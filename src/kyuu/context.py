@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
-S = TypeVar("S")
+from structlog.stdlib import BoundLogger
 
-Logger = logging.LoggerAdapter[logging.Logger]
+S = TypeVar("S")
 
 
 @dataclass(slots=True)
@@ -28,4 +27,4 @@ class Context(Generic[S]):
     headers: dict[str, str]
     state: S
     app_state: Any
-    log: Logger
+    log: BoundLogger

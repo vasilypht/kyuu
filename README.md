@@ -57,7 +57,7 @@ invoices = billing.queue("invoices", concurrency=10)
 
 @invoices.task
 async def charge(ctx: Context[State], invoice_id: int) -> None:
-    ctx.log.info("attempt %s", ctx.attempt)
+    ctx.log.info("charging", invoice_id=invoice_id)
     await ctx.state.payments.charge(invoice_id)
 
 
@@ -108,8 +108,25 @@ class Timing(Middleware):
         try:
             return await call_next(ctx)
         finally:
-            ctx.log.info("%.2fs", perf_counter() - start)
+            ctx.log.info("timing", seconds=perf_counter() - start)
 ```
+
+## Logs
+
+```bash
+kyuu run app:app --log-format console   # readable, colored in a terminal; the default
+kyuu run app:app --log-format json      # one JSON object per line
+```
+
+`ctx.log` is a [structlog](https://www.structlog.org) logger. Everything logged inside a task,
+including records of other libraries, carries `task_id`, `task`, `queue` and `attempt`:
+
+```json
+{"event": "charging", "task_id": "0b9d...", "task": "billing.charge", "queue": "billing.invoices", "attempt": 1, "invoice_id": 7, "level": "info", "logger": "kyuu.task.billing.charge", "timestamp": "2026-12-31T15:00:00Z"}
+```
+
+If you run the worker from your own code, kyuu writes to the standard `logging` module and changes
+no settings. Call `kyuu.configure_logging("json")` to get the same output as from the CLI.
 
 ## Tests
 

@@ -4,9 +4,9 @@ import asyncio
 import contextvars
 import dataclasses
 import functools
-import logging
 import os
 import socket
+import time
 import traceback
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -14,9 +14,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any
 
+import structlog
+
 from .backends import Delivery
 from .context import Context
 from .errors import ConfigError, Reject, RetryLater, SerializationError
+from .log import get_logger
 from .message import Message
 from .retry import Retry
 from .routing import DEFAULT_RETRY, Queue, Router, Task, Unset
@@ -24,7 +27,7 @@ from .routing import DEFAULT_RETRY, Queue, Router, Task, Unset
 if TYPE_CHECKING:
     from .app import App
 
-logger = logging.getLogger("kyuu")
+logger = get_logger("kyuu.worker")
 
 POLL = 0.5  # how long one fetch blocks: bounds shutdown latency and delayed-task precision
 
@@ -67,9 +70,7 @@ class Worker:
         async with AsyncExitStack() as stack:
             await self._start_lifespans(stack)
             logger.info(
-                "worker %s started, queues: %s",
-                self.consumer,
-                ", ".join(q.name for q in self.queues),
+                "worker started", worker=self.consumer, queues=[q.name for q in self.queues]
             )
             heartbeat = asyncio.create_task(self._heartbeat())
             loops = [asyncio.create_task(self._consume(queue)) for queue in self.queues]
@@ -86,7 +87,7 @@ class Worker:
                 for pool in self._pools.values():
                     pool.shutdown(wait=False, cancel_futures=True)
                 await self._forget()
-        logger.info("worker %s stopped", self.consumer)
+        logger.info("worker stopped", worker=self.consumer)
 
     async def _start_lifespans(self, stack: AsyncExitStack[bool | None]) -> None:
         """Enter lifespans from the App down, only for routers whose queues are served."""
@@ -102,10 +103,10 @@ class Worker:
     async def _drain(self) -> None:
         if not self._running:
             return
-        logger.info("waiting up to %ss for %d running tasks", self.grace, len(self._running))
+        logger.info("waiting for running tasks", count=len(self._running), grace=self.grace)
         _, late = await asyncio.wait(list(self._running), timeout=self.grace)
         if late:
-            logger.warning("returning %d unfinished tasks to their queues", len(late))
+            logger.warning("returning unfinished tasks to their queues", count=len(late))
             self._aborting = True
             for job in late:
                 job.cancel()
@@ -116,7 +117,7 @@ class Worker:
             try:
                 await self.backend.forget_consumer(queue.name, self.consumer)
             except Exception:
-                logger.debug("could not unregister from %s", queue.name, exc_info=True)
+                logger.debug("could not unregister", queue=queue.name, exc_info=True)
 
     async def _heartbeat(self) -> None:
         while True:
@@ -152,7 +153,7 @@ class Worker:
                     raise
                 pause = min(2.0**failures, 30.0)
                 failures += 1
-                logger.exception("queue %s is unavailable, next try in %ss", queue.name, pause)
+                logger.exception("queue is unavailable", queue=queue.name, retry_in=pause)
                 await self._sleep(pause)
                 continue
             failures = 0
@@ -193,17 +194,25 @@ class Worker:
             message = Message.loads(delivery.payload)
         except SerializationError as exc:
             error = str(exc)
-            logger.error("queue %s: %s", queue.name, error)
+            logger.error("message is unreadable", queue=queue.name, error=error)
             await self._settle(lambda: self.backend.bury(delivery, delivery.payload, error))
             return
 
         # Every extra delivery means that a worker disappeared while running this attempt.
         # They count as attempts, otherwise a task that kills its worker would run forever.
         message.attempt += delivery.deliveries - 1
+        # This coroutine is an asyncio task of its own, so the fields do not leak to others.
+        structlog.contextvars.bind_contextvars(
+            task_id=message.id,
+            task=message.task,
+            queue=message.queue,
+            attempt=message.attempt,
+        )
+        started = time.perf_counter()
         task = self.tasks.get(message.task)
         retry = task.retry if task else _queue_retry(queue)
         if message.attempt > retry.max_attempts:
-            logger.error("%s[%s] lost its worker too many times", message.task, message.id)
+            logger.error("task lost its worker too many times")
             error = "the worker was lost while running the last attempt"
             message.attempt -= 1
             await self._settle(lambda: self.backend.bury(delivery, message.dumps(), error))
@@ -214,32 +223,35 @@ class Worker:
                 # Usually a rolling deploy: a newer worker may know the task.
                 raise ConfigError(f"unknown task {message.task!r}")
             await self._execute(queue, task, message, retry.max_attempts)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if self._aborting:
                 await self._settle(lambda: self.backend.retry(delivery, message.dumps(), 0))
                 return
-            await self._fail(delivery, message, retry.max_attempts, 0, traceback.format_exc())
+            await self._fail(delivery, message, retry.max_attempts, 0, exc)
         except Reject as exc:
-            logger.warning("%s[%s] rejected: %s", message.task, message.id, exc)
             error = f"rejected: {exc}"
+            logger.warning("task rejected", reason=str(exc))
             await self._settle(lambda: self.backend.bury(delivery, message.dumps(), error))
         except RetryLater as exc:
-            await self._fail(delivery, message, retry.max_attempts, exc.delay, str(exc))
-        except Exception:
+            await self._fail(delivery, message, retry.max_attempts, exc.delay, exc)
+        except Exception as exc:
             delay = retry.delay_after(message.attempt)
-            await self._fail(delivery, message, retry.max_attempts, delay, traceback.format_exc())
+            await self._fail(delivery, message, retry.max_attempts, delay, exc)
         else:
+            logger.info("task succeeded", duration=round(time.perf_counter() - started, 3))
             await self._settle(lambda: self.backend.ack(delivery))
 
     async def _fail(
-        self, delivery: Delivery, message: Message, limit: int, delay: float, error: str
+        self, delivery: Delivery, message: Message, limit: int, delay: float, exc: BaseException
     ) -> None:
-        label = f"{message.task}[{message.id}] attempt {message.attempt}/{limit}"
+        planned = isinstance(exc, RetryLater)
+        error = str(exc) if planned else "".join(traceback.format_exception(exc))
+        details: dict[str, Any] = {"error": str(exc)} if planned else {"exc_info": exc}
         if message.attempt >= limit:
-            logger.error("%s failed, moved to dead letters\n%s", label, error)
+            logger.error("task failed, no attempts left", max_attempts=limit, **details)
             await self._settle(lambda: self.backend.bury(delivery, message.dumps(), error))
             return
-        logger.warning("%s failed, next one in %.1fs\n%s", label, delay, error)
+        logger.warning("task failed, will retry", retry_in=round(delay, 1), **details)
         again = dataclasses.replace(message, attempt=message.attempt + 1)
         await self._settle(lambda: self.backend.retry(delivery, again.dumps(), delay))
 
@@ -250,12 +262,12 @@ class Worker:
                 result = await operation()
                 break
             except Exception as exc:
-                logger.warning("backend error, next try in %ss: %r", pause, exc)
+                logger.warning("backend error", retry_in=pause, error=repr(exc))
                 await asyncio.sleep(pause)
         else:
             result = await operation()
         if result is False:
-            logger.warning("the lease was lost, another worker has taken the task over")
+            logger.warning("lease lost, another worker has taken the task over")
 
     async def _execute(
         self, queue: Queue, task: Task[Any, Any, Any], message: Message, max_attempts: int
@@ -278,10 +290,7 @@ class Worker:
             headers=message.headers,
             state=state,
             app_state=self._states.get(self.app),
-            log=logging.LoggerAdapter(
-                logging.getLogger(f"kyuu.task.{message.task}"),
-                {"task_id": message.id, "attempt": message.attempt},
-            ),
+            log=get_logger(f"kyuu.task.{message.task}"),
         )
 
         async def call(ctx: Context[Any]) -> Any:

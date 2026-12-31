@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
-import logging
 import os
 import signal
 import subprocess
@@ -14,6 +13,7 @@ from typing import Any
 
 from .app import App
 from .errors import KyuuError
+from .log import configure_logging, get_logger
 from .message import Message
 
 QUICK_EXIT = 5.0  # a child that dies sooner is misconfigured, restarting it is pointless
@@ -74,7 +74,7 @@ def _supervise(argv: Sequence[str], count: int) -> int:
             if time.monotonic() - started < QUICK_EXIT:
                 code, stopping = 1, True
                 break
-            logging.getLogger("kyuu").error("worker %d died (%d), replacing", child.pid, status)
+            get_logger("kyuu.cli").error("worker died, replacing", pid=child.pid, status=status)
             children.append((subprocess.Popen(command), time.monotonic()))
     for child, _ in children:
         if child.poll() is None:
@@ -131,7 +131,13 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--grace", type=float, default=30.0, help="seconds to finish running tasks on shutdown"
     )
-    run.add_argument("--log-level", default="INFO")
+    run.add_argument(
+        "--log-level",
+        default="INFO",
+        type=str.upper,
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+    )
+    run.add_argument("--log-format", default="console", choices=["console", "json"])
 
     stats = commands.add_parser("stats", help="show queue sizes")
     stats.add_argument("app")
@@ -151,10 +157,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(argv)
-    logging.basicConfig(
-        level=getattr(args, "log_level", "WARNING").upper(),
-        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
-    )
+    configure_logging(getattr(args, "log_format", "console"), getattr(args, "log_level", "WARNING"))
     try:
         app = load_app(args.app)
         if args.command == "run" and args.workers > 1:
