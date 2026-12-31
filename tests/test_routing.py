@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import datetime
-
 import pytest
 
 import kyuu
@@ -62,8 +60,8 @@ def test_arguments_are_checked_before_sending() -> None:
 
     with pytest.raises(TypeError, match="missing a required argument"):
         f.enqueue_sync()  # type: ignore[call-arg]
-    with pytest.raises(SerializationError, match="'f'"):
-        f.enqueue_sync(datetime.date.today())
+    with pytest.raises(SerializationError, match="f: argument 'x': object is not"):
+        f.enqueue_sync(object())
 
 
 def test_wiring_errors() -> None:

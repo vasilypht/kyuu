@@ -70,6 +70,24 @@ The context is optional: annotate the first parameter with `Context[...]` to rec
 
 In a web app, call `await app.close()` on shutdown to close the connections that `enqueue` opened.
 
+## Arguments
+
+Messages are plain JSON, and the annotations of the task tell the worker how to restore values:
+
+```python
+@reports.task
+async def export(day: date, owner: UUID, filters: Filters, formats: set[Format]) -> None: ...
+```
+
+Supported besides JSON types: `datetime`, `date`, `time`, `timedelta`, `UUID`, `Decimal`, `bytes`,
+enums, dataclasses, `TypedDict`, Pydantic v2 models, and lists, sets, tuples, dicts and unions of
+them. `enqueue` checks that every value would arrive unchanged and raises `SerializationError`
+otherwise, for example when a date is passed to a parameter without an annotation. The only
+exception: without a `tuple` annotation, a tuple arrives as a list.
+
+When you change the signature of a task, remember that the old messages are still in the queue.
+A message that does not fit becomes a dead letter right away.
+
 ## Failures
 
 - `Retry(max_attempts=3, delay=1, factor=2, max_delay=300)` can be set on the app, a router, a
@@ -114,7 +132,6 @@ Delivery is **at least once**: a task may run twice, so make tasks idempotent.
 - A sync task cannot be interrupted. After a timeout it is marked as failed, but its thread runs
   to the end.
 - Tasks are as durable as your Redis. Without AOF a Redis crash can lose recent ones.
-- Arguments are JSON: tuples arrive as lists, and dates or UUIDs have to be passed as strings.
 - Task results are not stored.
 
 Requires Python 3.11+ and Redis 6.2+.

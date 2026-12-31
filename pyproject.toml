@@ -19,7 +19,7 @@ redis = ["redis>=5.0.8"]
 kyuu = "kyuu.cli:main"
 
 [dependency-groups]
-dev = ["kyuu[redis]", "mypy>=1.13", "pyright>=1.1.390", "pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.8"]
+dev = ["kyuu[redis]", "mypy>=1.13", "pydantic>=2.7", "pyright>=1.1.390", "pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.8"]
 
 [tool.uv.sources]
 kyuu = { workspace = true }

@@ -9,8 +9,9 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Concatenate, Final, Generic, ParamSpec, TypeVar, overload
 
+from .codec import Codec
 from .context import Context
-from .errors import ConfigError, NotBoundError
+from .errors import ConfigError, NotBoundError, SerializationError
 from .message import Message
 from .middleware import Middleware
 from .retry import Retry
@@ -97,6 +98,7 @@ class Task(Generic[C, P, T]):
         if self.takes_context:
             signature = signature.replace(parameters=list(signature.parameters.values())[1:])
         self._signature = signature
+        self.codec = Codec(fn, signature)
         functools.update_wrapper(self, fn)
 
     def __call__(self, *args: C.args, **kwargs: C.kwargs) -> T:
@@ -148,11 +150,18 @@ class Task(Generic[C, P, T]):
         """The same for code without an event loop: Django, Flask, scripts, sync tasks."""
         return Call[P](self).enqueue_sync(*args, **kwargs)
 
-    def check_arguments(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+    def dump_arguments(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[list[Any], dict[str, Any]]:
+        """Fail on wrong arguments here and not later in a worker."""
         try:
             self._signature.bind(*args, **kwargs)
         except TypeError as exc:
             raise TypeError(f"{self.local_name}: {exc}") from None
+        try:
+            return self.codec.dump(args, kwargs)
+        except SerializationError as exc:
+            raise SerializationError(f"{self.local_name}: {exc}") from exc.__cause__
 
 
 class Call(Generic[P]):
@@ -170,16 +179,15 @@ class Call(Generic[P]):
         self._headers = headers or {}
 
     def _prepare(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[App, Message, str]:
-        # A typo in the arguments should fail here and not later in a worker.
-        self._task.check_arguments(args, kwargs)
+        json_args, json_kwargs = self._task.dump_arguments(args, kwargs)
         app = self._task.home.router.app
         if self._queue.router.app is not app:
             raise ConfigError(f"queue {self._queue.name!r} belongs to another App")
         message = Message(
             task=self._task.name,
             queue=self._queue.name,
-            args=list(args),
-            kwargs=kwargs,
+            args=json_args,
+            kwargs=json_kwargs,
             headers=dict(self._headers),
         )
         for middleware in self._task.middleware_chain():

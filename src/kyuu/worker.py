@@ -260,6 +260,11 @@ class Worker:
     async def _execute(
         self, queue: Queue, task: Task[Any, Any, Any], message: Message, max_attempts: int
     ) -> Any:
+        # Arguments that do not fit now will not fit on the next attempt either.
+        try:
+            args, kwargs = task.codec.load(message.args, message.kwargs)
+        except SerializationError as exc:
+            raise Reject(str(exc)) from exc
         state = self._states.get(task.home.router)
         ctx: Context[Any] = Context(
             id=message.id,
@@ -268,8 +273,8 @@ class Worker:
             attempt=message.attempt,
             max_attempts=max_attempts,
             enqueued_at=message.enqueued_at,
-            args=message.args,
-            kwargs=message.kwargs,
+            args=args,
+            kwargs=kwargs,
             headers=message.headers,
             state=state,
             app_state=self._states.get(self.app),
