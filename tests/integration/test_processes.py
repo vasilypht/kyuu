@@ -1,7 +1,5 @@
 """Real processes, real signals, a real Redis."""
 
-from __future__ import annotations
-
 import asyncio
 import os
 import signal
@@ -9,13 +7,16 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 
 import pytest
+from redis_server import RedisServer
 
 from kyuu import App
 from kyuu.backends.redis import RedisBackend
+
+pytestmark = pytest.mark.integration
 
 APP = """
 import asyncio, os, time
@@ -38,9 +39,10 @@ async def job(ctx: Context[None], n: int, seconds: float):
 
 class Env:
     def __init__(self, path: Path, url: str) -> None:
+        super().__init__()
         self.path, self.log = path, path / "log"
         self.log.touch()
-        (path / "crashapp.py").write_text(APP)
+        _ = (path / "crashapp.py").write_text(APP)
         self.prefix = uuid.uuid4().hex
         self.env = {
             **os.environ,
@@ -72,25 +74,25 @@ def _job(n: int, seconds: float) -> None: ...
 
 
 @pytest.fixture
-def env(tmp_path, redis_server):  # type: ignore[no-untyped-def]
+def env(tmp_path: Path, redis_server: RedisServer) -> Generator[Env, None, None]:
     env = Env(tmp_path, redis_server.url)
     yield env
     for process in env.processes:
         if process.poll() is None:
             process.kill()
-        process.wait()
+        _ = process.wait()
 
 
 def test_sigkill_in_the_middle_of_a_task(env: Env) -> None:
     victim = env.worker()
     for n in range(5):
-        env.job.enqueue_sync(n, 1.0)
+        _ = env.job.enqueue_sync(n, 1.0)
     env.wait(lambda: len(env.lines("start")) == 5)
     victim.send_signal(signal.SIGKILL)
-    victim.wait()
+    _ = victim.wait()
     assert env.lines("done") == []
 
-    env.worker()
+    _ = env.worker()
     env.wait(lambda: len(env.lines("done")) == 5)
     assert sorted(env.lines("done")) == [f"done {n}" for n in range(5)]
     assert {line.split()[2] for line in env.lines("start")[5:]} == {"2"}
@@ -98,7 +100,7 @@ def test_sigkill_in_the_middle_of_a_task(env: Env) -> None:
 
 def test_sigterm_finishes_running_tasks(env: Env) -> None:
     worker = env.worker()
-    env.job.enqueue_sync(1, 0.7)
+    _ = env.job.enqueue_sync(1, 0.7)
     env.wait(lambda: len(env.lines("start")) == 1)
     worker.send_signal(signal.SIGTERM)
     assert worker.wait(10) == 0
@@ -107,10 +109,10 @@ def test_sigterm_finishes_running_tasks(env: Env) -> None:
 
 def test_supervisor_replaces_a_dead_child(env: Env) -> None:
     parent = env.worker("--workers", "2")
-    env.job.enqueue_sync(1, 0)
+    _ = env.job.enqueue_sync(1, 0)
     env.wait(lambda: len(env.lines("done")) == 1)
     time.sleep(5.5)  # after that a crash is not treated as a configuration error
-    env.job.enqueue_sync(2, 1.0)
+    _ = env.job.enqueue_sync(2, 1.0)
     env.wait(lambda: len(env.lines("start 2")) == 1)
     os.kill(int(env.lines("start 2")[0].split()[3]), signal.SIGKILL)
     env.wait(lambda: len(env.lines("done 2")) == 1)
@@ -119,22 +121,26 @@ def test_supervisor_replaces_a_dead_child(env: Env) -> None:
     assert parent.wait(10) == 0
 
 
-def test_redis_restart(env: Env, redis_server) -> None:  # type: ignore[no-untyped-def]
-    env.worker()
-    env.job.enqueue_sync(1, 1.0)
+def test_redis_restart(env: Env, redis_server: RedisServer) -> None:
+    _ = env.worker()
+    _ = env.job.enqueue_sync(1, 1.0)
     env.wait(lambda: len(env.lines("start")) == 1)
     redis_server.stop()
     time.sleep(1.5)
     redis_server.start()
     env.wait(lambda: len(env.lines("done 1")) >= 1)
-    env.job.enqueue_sync(2, 0)
+    _ = env.job.enqueue_sync(2, 0)
     env.wait(lambda: len(env.lines("done 2")) >= 1)
 
 
 def test_enqueue_from_several_event_loops(env: Env) -> None:
+    async def send(n: int) -> None:
+        _ = await env.job.enqueue(n, 0)
+        await env.app.close()
+
     for n in range(3):
-        asyncio.run(env.job.enqueue(n, 0))
-    env.worker("--burst").wait(20)
+        asyncio.run(send(n))
+    _ = env.worker("--burst").wait(20)
     assert len(env.lines("done")) == 3
 
 

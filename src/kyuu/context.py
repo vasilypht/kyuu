@@ -1,20 +1,43 @@
-from __future__ import annotations
+"""What a running task knows about itself."""
 
-import logging
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
 
-S = TypeVar("S")
-
-Logger = logging.LoggerAdapter[logging.Logger]
+from structlog.stdlib import BoundLogger
 
 
-@dataclass(slots=True)
-class Context(Generic[S]):
-    """Passed to a task whose first parameter is annotated with `Context[...]`.
+@dataclass(frozen=True, slots=True)
+class Context[S]:
+    """Passed to a task whose first parameter is annotated with ``Context[...]``.
 
-    `state` is what the lifespan of the nearest router yielded, `app_state` is what the
-    lifespan of the App yielded.
+    Frozen, which also makes it covariant: a function that accepts ``Context[object]``, such as a
+    middleware, works for tasks with any state.
+
+    Attributes
+    ----------
+    id : str
+        Task id, the same for all attempts.
+    task : str
+        Full task name.
+    queue : str
+        Full name of the queue the task was sent to.
+    attempt : int
+        Number of the current attempt, from 1.
+    max_attempts : int
+        The limit from the retry policy.
+    enqueued_at : float
+        Unix time of the first enqueueing, by the clock of the sender.
+    args : list[object]
+        Decoded positional arguments, without the context.
+    kwargs : dict[str, object]
+        Decoded keyword arguments.
+    headers : dict[str, str]
+        Metadata of the message.
+    state : S
+        What the lifespan of the nearest router yielded, or None without a lifespan.
+    app_state : object
+        What the lifespan of the App yielded, or None.
+    log : BoundLogger
+        Logger named after the task. Its records carry the id, queue and attempt.
     """
 
     id: str
@@ -23,9 +46,9 @@ class Context(Generic[S]):
     attempt: int
     max_attempts: int
     enqueued_at: float
-    args: list[Any]
-    kwargs: dict[str, Any]
+    args: list[object]
+    kwargs: dict[str, object]
     headers: dict[str, str]
     state: S
-    app_state: Any
-    log: Logger
+    app_state: object
+    log: BoundLogger

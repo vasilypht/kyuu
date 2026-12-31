@@ -11,6 +11,7 @@ from .errors import (
     RetryLater,
     SerializationError,
 )
+from .log import configure_logging
 from .message import Message
 from .middleware import CallNext, Middleware
 from .retry import Retry
@@ -35,4 +36,5 @@ __all__ = [
     "Router",
     "SerializationError",
     "Task",
+    "configure_logging",
 ]

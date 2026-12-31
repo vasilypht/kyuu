@@ -1,9 +1,14 @@
-from __future__ import annotations
+"""Queues in Redis Streams.
+
+Every queue has three keys, ``{prefix}:{{queue}}:ready``, ``:delayed`` and ``:dead``. A consumer
+group on ``ready`` tracks leases: a pending entry is a running payload, and its idle time is the
+age of the lease. State changes that touch several keys are Lua scripts, so a crash in between
+cannot lose or duplicate a payload.
+"""
 
 import asyncio
 import threading
-from collections.abc import Awaitable
-from typing import Any, cast
+from typing import cast, override
 from weakref import WeakKeyDictionary
 
 from ..errors import ConfigError
@@ -14,12 +19,13 @@ try:
     import redis.asyncio
     from redis.exceptions import ResponseError
 except ImportError as exc:
-    raise ConfigError(
-        "the Redis backend needs an extra package: pip install 'kyuu[redis]'"
-    ) from exc
+    raise ConfigError("the Redis backend needs an extra package: pip install 'kyuu[redis]'") from exc
 
-GROUP = "kyuu"
-DEAD_LIMIT = 10_000
+_GROUP = "kyuu"
+
+# Dead letters above this number push out the oldest ones, so that a broken task cannot fill the
+# memory of Redis.
+_DEAD_LIMIT = 10_000
 
 # All timestamps come from the Redis clock, so clock skew between machines does not matter.
 _NOW = """
@@ -130,155 +136,247 @@ end
 
 
 def _ms(seconds: float) -> int:
+    """Convert seconds to whole milliseconds.
+
+    Parameters
+    ----------
+    seconds : float
+        Duration. Negative values count as zero.
+
+    Returns
+    -------
+    int
+        Milliseconds.
+    """
     return max(0, round(seconds * 1000))
 
 
 class RedisBackend(Backend):
-    """Redis Streams with a consumer group per queue. Needs Redis 6.2 or newer."""
+    """Needs Redis 6.2 or newer. Connects on first use.
 
-    def __init__(self, url: str, *, prefix: str = "kyuu", **options: Any) -> None:
-        self._url = url
-        self._prefix = prefix
-        self._options = {
-            "protocol": 2,  # reply shapes differ in RESP3
-            "max_connections": 100,
-            "timeout": 30,  # a burst of calls waits for a free connection instead of failing
-            **options,
-            "decode_responses": True,
-        }
+    Tasks are as durable as Redis itself: without AOF a crash of Redis loses recent ones.
+
+    Parameters
+    ----------
+    url : str
+        Address as redis-py understands it. Options of the connection go to its query.
+    prefix : str
+        Start of every key. Apps with different prefixes can share one database.
+    max_connections : int
+        Size of the pool. Every served queue holds one connection while it waits for work.
+    pool_timeout : float
+        Seconds a call waits for a free connection. A burst of calls queues up instead of failing.
+    """
+
+    def __init__(self, url: str, *, prefix: str = "kyuu", max_connections: int = 100, pool_timeout: float = 30) -> None:
+        super().__init__()
+        self._url: str = url
+        self._prefix: str = prefix
+        self._max_connections: int = max_connections
+        self._pool_timeout: float = pool_timeout
         # An asyncio client belongs to the event loop it was first used in.
-        self._clients: WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = WeakKeyDictionary()
-        self._sync: Any = None
-        self._sync_lock = threading.Lock()
+        self._clients: WeakKeyDictionary[asyncio.AbstractEventLoop, redis.asyncio.Redis] = WeakKeyDictionary()
+        self._sync_client: redis.Redis | None = None
+        self._sync_lock: threading.Lock = threading.Lock()
 
     @property
-    def _client(self) -> Any:
+    def _client(self) -> redis.asyncio.Redis:
+        """Client of the running event loop, created on first use."""
         loop = asyncio.get_running_loop()
         client = self._clients.get(loop)
         if client is None:
-            pool = redis.asyncio.BlockingConnectionPool.from_url(self._url, **self._options)
+            pool = redis.asyncio.BlockingConnectionPool.from_url(
+                self._url,
+                protocol=2,  # reply shapes differ in RESP3
+                decode_responses=True,
+                max_connections=self._max_connections,
+                timeout=self._pool_timeout,
+            )
             client = redis.asyncio.Redis.from_pool(pool)
             self._clients[loop] = client
         return client
 
+    def _get_sync_client(self) -> redis.Redis:
+        """Return the client for code without an event loop.
+
+        Returns
+        -------
+        redis.Redis
+            One client for all threads, created on first use.
+        """
+        with self._sync_lock:
+            if self._sync_client is None:
+                pool = redis.BlockingConnectionPool.from_url(
+                    self._url,
+                    protocol=2,
+                    decode_responses=True,
+                    max_connections=self._max_connections,
+                    timeout=self._pool_timeout,
+                )
+                self._sync_client = redis.Redis.from_pool(pool)
+            return self._sync_client
+
     def _key(self, queue: str, kind: str) -> str:
-        # The braces keep all keys of one queue in one Redis Cluster slot.
+        """Build a key name.
+
+        Parameters
+        ----------
+        queue : str
+            Queue name. The braces keep all keys of a queue in one Redis Cluster slot, which
+            scripts require.
+        kind : str
+            ``"ready"``, ``"delayed"`` or ``"dead"``.
+
+        Returns
+        -------
+        str
+            For example ``kyuu:{emails}:ready``.
+        """
         return f"{self._prefix}:{{{queue}}}:{kind}"
 
-    async def _eval(self, script: str, keys: list[str], *args: Any) -> Any:
-        return await cast(Awaitable[Any], self._client.register_script(script)(keys, args))
+    async def _eval(self, script: str, keys: list[str], *args: str | int) -> object:
+        """Run a Lua script, uploading it when Redis does not have it.
 
-    async def _create_group(self, ready: str) -> None:
-        try:
-            await self._client.xgroup_create(ready, GROUP, id="0", mkstream=True)
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):
-                raise
+        Parameters
+        ----------
+        script : str
+            Source of the script.
+        keys : list[str]
+            Its ``KEYS``.
+        *args : str | int
+            Its ``ARGV``.
 
+        Returns
+        -------
+        object
+            The reply. Its shape depends on the script.
+        """
+        return cast("object", await self._client.register_script(script)(keys, args))
+
+    async def _fetch(self, queue: str, consumer: str, limit: int, wait: float, lease: float) -> list[Delivery]:
+        """Do the work of :meth:`fetch` for a queue whose consumer group exists.
+
+        Parameters
+        ----------
+        queue : str
+            Queue name.
+        consumer : str
+            Name of the caller.
+        limit : int
+            Most payloads to return.
+        wait : float
+            Seconds to wait for new ones.
+        lease : float
+            Idle seconds after which a pending entry is taken over.
+
+        Returns
+        -------
+        list[Delivery]
+            Either taken over payloads or new ones.
+        """
+        ready = self._key(queue, "ready")
+        reply = await self._eval(_PREPARE, [ready, self._key(queue, "delayed")], _GROUP, consumer, _ms(lease), limit)
+        # The casts below describe replies whose shape is fixed by _PREPARE and by XREADGROUP.
+        if reclaimed := cast("list[tuple[str, str, int]]", reply):
+            return [Delivery(id_, queue, consumer, payload, int(count)) for id_, payload, count in reclaimed]
+        block = max(1, _ms(wait))  # BLOCK 0 would wait forever
+        streams = cast(
+            "list[tuple[str, list[tuple[str, dict[str, str]]]]] | None",
+            await self._client.xreadgroup(_GROUP, consumer, {ready: ">"}, count=limit, block=block),
+        )
+        return [
+            Delivery(id_, queue, consumer, fields["p"], 1) for _, entries in streams or [] for id_, fields in entries
+        ]
+
+    @override
     async def enqueue(self, queue: str, payload: str, delay: float = 0) -> None:
         keys = [self._key(queue, "ready"), self._key(queue, "delayed")]
-        await self._eval(_ENQUEUE, keys, payload, _ms(delay))
+        _ = await self._eval(_ENQUEUE, keys, payload, _ms(delay))
 
+    @override
     def enqueue_sync(self, queue: str, payload: str, delay: float = 0) -> None:
-        with self._sync_lock:
-            if self._sync is None:
-                pool = redis.BlockingConnectionPool.from_url(self._url, **self._options)
-                self._sync = redis.Redis.from_pool(pool)
         keys = [self._key(queue, "ready"), self._key(queue, "delayed")]
-        self._sync.register_script(_ENQUEUE)(keys, [payload, _ms(delay)])
+        _ = self._get_sync_client().register_script(_ENQUEUE)(keys, [payload, _ms(delay)])
 
-    async def fetch(
-        self, queue: str, consumer: str, *, limit: int, wait: float, lease: float
-    ) -> list[Delivery]:
+    @override
+    async def fetch(self, queue: str, consumer: str, *, limit: int, wait: float, lease: float) -> list[Delivery]:
         try:
             return await self._fetch(queue, consumer, limit, wait, lease)
         except ResponseError as exc:
             if "NOGROUP" not in str(exc):
                 raise
         # First use of the queue, or somebody flushed Redis.
-        await self._create_group(self._key(queue, "ready"))
+        try:
+            _ = await self._client.xgroup_create(self._key(queue, "ready"), _GROUP, id="0", mkstream=True)
+        except ResponseError as exc:
+            if "BUSYGROUP" not in str(exc):  # another worker was faster
+                raise
         return await self._fetch(queue, consumer, limit, wait, lease)
 
-    async def _fetch(
-        self, queue: str, consumer: str, limit: int, wait: float, lease: float
-    ) -> list[Delivery]:
-        ready = self._key(queue, "ready")
-        reclaimed = await self._eval(
-            _PREPARE, [ready, self._key(queue, "delayed")], GROUP, consumer, _ms(lease), limit
-        )
-        if reclaimed:
-            return [Delivery(id_, queue, consumer, p, int(n)) for id_, p, n in reclaimed]
-        block = max(1, _ms(wait))  # BLOCK 0 would wait forever
-        reply = await self._client.xreadgroup(
-            GROUP, consumer, {ready: ">"}, count=limit, block=block
-        )
-        return [
-            Delivery(id_, queue, consumer, fields["p"], 1)
-            for _, entries in reply or []
-            for id_, fields in entries
-        ]
-
+    @override
     async def extend(self, deliveries: list[Delivery]) -> None:
         groups: dict[tuple[str, str], list[str]] = {}
-        for d in deliveries:
-            groups.setdefault((d.queue, d.consumer), []).append(d.id)
+        for delivery in deliveries:
+            groups.setdefault((delivery.queue, delivery.consumer), []).append(delivery.id)
         for (queue, consumer), ids in groups.items():
-            await self._eval(_EXTEND, [self._key(queue, "ready")], GROUP, consumer, *ids)
+            _ = await self._eval(_EXTEND, [self._key(queue, "ready")], _GROUP, consumer, *ids)
 
+    @override
     async def ack(self, delivery: Delivery) -> None:
         ready = self._key(delivery.queue, "ready")
         async with self._client.pipeline(transaction=True) as pipe:
-            pipe.xack(ready, GROUP, delivery.id)
-            pipe.xdel(ready, delivery.id)
-            await pipe.execute()
+            _ = pipe.xack(ready, _GROUP, delivery.id)
+            _ = pipe.xdel(ready, delivery.id)
+            _ = await pipe.execute()
 
+    @override
     async def retry(self, delivery: Delivery, payload: str, delay: float) -> bool:
         keys = [self._key(delivery.queue, "ready"), self._key(delivery.queue, "delayed")]
-        return bool(
-            await self._eval(
-                _RETRY, keys, GROUP, delivery.consumer, delivery.id, payload, _ms(delay)
-            )
-        )
+        return bool(await self._eval(_RETRY, keys, _GROUP, delivery.consumer, delivery.id, payload, _ms(delay)))
 
+    @override
     async def bury(self, delivery: Delivery, payload: str, error: str) -> bool:
         keys = [self._key(delivery.queue, "ready"), self._key(delivery.queue, "dead")]
-        return bool(
-            await self._eval(
-                _BURY, keys, GROUP, delivery.consumer, delivery.id, payload, error, DEAD_LIMIT
-            )
-        )
+        return bool(await self._eval(_BURY, keys, _GROUP, delivery.consumer, delivery.id, payload, error, _DEAD_LIMIT))
 
+    @override
     async def stats(self, queue: str) -> Stats:
         client = self._client
         ready = self._key(queue, "ready")
         try:
-            running = int((await client.xpending(ready, GROUP))["pending"])
+            pending = cast("dict[str, int]", await client.xpending(ready, _GROUP))
+            running = pending["pending"]
         except ResponseError as exc:
             if "NOGROUP" not in str(exc):
                 raise
             running = 0
         total = await client.xlen(ready)
         return Stats(
+            # The two numbers are read one after another and may disagree for a moment.
             ready=max(0, total - running),
             delayed=await client.zcard(self._key(queue, "delayed")),
             running=running,
             dead=await client.xlen(self._key(queue, "dead")),
         )
 
+    @override
     async def dead_letters(self, queue: str, limit: int = 100) -> list[DeadLetter]:
-        entries = await self._client.xrange(self._key(queue, "dead"), count=limit)
-        return [
-            DeadLetter(id_, fields["p"], fields["e"], int(id_.split("-")[0]) / 1000)
-            for id_, fields in entries
-        ]
+        entries = cast(
+            "list[tuple[str, dict[str, str]]]", await self._client.xrange(self._key(queue, "dead"), count=limit)
+        )
+        # The id of a stream entry starts with the time of its creation in milliseconds.
+        return [DeadLetter(id_, item["p"], item["e"], int(id_.split("-")[0]) / 1000) for id_, item in entries]
 
+    @override
     async def revive(self, queue: str, dead_id: str, payload: str) -> bool:
         keys = [self._key(queue, "ready"), self._key(queue, "dead")]
         return bool(await self._eval(_REVIVE, keys, dead_id, payload))
 
+    @override
     async def forget_consumer(self, queue: str, consumer: str) -> None:
-        await self._eval(_FORGET, [self._key(queue, "ready")], GROUP, consumer)
+        _ = await self._eval(_FORGET, [self._key(queue, "ready")], _GROUP, consumer)
 
+    @override
     async def close(self) -> None:
         client = self._clients.pop(asyncio.get_running_loop(), None)
         if client is not None:

@@ -9,8 +9,8 @@ description = "Typed task queues for Python: many queues in one app, async and s
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
-dependencies = []
+requires-python = ">=3.12"
+dependencies = ["structlog>=24.1"]
 
 [project.optional-dependencies]
 redis = ["redis>=5.0.8"]
@@ -19,27 +19,65 @@ redis = ["redis>=5.0.8"]
 kyuu = "kyuu.cli:main"
 
 [dependency-groups]
-dev = ["kyuu[redis]", "mypy>=1.13", "pyright>=1.1.390", "pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.8"]
+dev = ["kyuu[redis]", "mypy>=1.13", "pydantic>=2.7", "pydoclint>=0.6", "pyright>=1.1.390", "pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.8"]
 
 [tool.uv.sources]
 kyuu = { workspace = true }
 
 [tool.uv.workspace]
 
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE"]
+
 [tool.pytest.ini_options]
+testpaths = ["tests"]
+# Shared contracts are imported as `contracts.backend`.
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not integration"]
+xfail_strict = true
+filterwarnings = ["error"]
+markers = ["integration: starts a real redis-server; run with `pytest -m integration`"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-testpaths = ["tests"]
 
 [tool.ruff]
-line-length = 100
+target-version = "py312"
+line-length = 120
+extend-exclude = [".agents"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "D", "ASYNC", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+# Test names describe the behavior; docstrings are optional there.
+"tests/**" = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.pydoclint]
+style = "numpy"
+arg-type-hints-in-docstring = true
+check-return-types = true
+skip-checking-short-docstrings = false
+check-class-attributes = false
+skip-checking-raises = true
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["tests"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+reportImplicitOverride = "warning"
+reportUnusedCallResult = "warning"
+reportPrivateUsage = "warning"
+reportImplicitStringConcatenation = "warning"
+reportMissingSuperCall = "warning"
+reportCallInDefaultInitializer = "warning"
+reportUnreachable = "warning"
+reportDeprecated = "warning"
+
+# mypy stays next to pyright because users check their tasks with either of them.
 [tool.mypy]
 strict = true
 files = ["src", "tests/typing_cases.py"]
-
-[tool.pyright]
-include = ["src", "tests/typing_cases.py"]

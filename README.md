@@ -57,7 +57,7 @@ invoices = billing.queue("invoices", concurrency=10)
 
 @invoices.task
 async def charge(ctx: Context[State], invoice_id: int) -> None:
-    ctx.log.info("attempt %s", ctx.attempt)
+    ctx.log.info("charging", invoice_id=invoice_id)
     await ctx.state.payments.charge(invoice_id)
 
 
@@ -66,9 +66,28 @@ await charge.enqueue(1)  # queue "billing.invoices", task "billing.charge"
 ```
 
 The context is optional: annotate the first parameter with `Context[...]` to receive it.
+Give other first parameters a real type: mypy and pyright take `Any` and `object` for a context.
 `ctx.state` comes from the nearest router with a lifespan, `ctx.app_state` from the app.
 
 In a web app, call `await app.close()` on shutdown to close the connections that `enqueue` opened.
+
+## Arguments
+
+Messages are plain JSON, and the annotations of the task tell the worker how to restore values:
+
+```python
+@reports.task
+async def export(day: date, owner: UUID, filters: Filters, formats: set[Format]) -> None: ...
+```
+
+Supported besides JSON types: `datetime`, `date`, `time`, `timedelta`, `UUID`, `Decimal`, `bytes`,
+enums, dataclasses, `TypedDict`, Pydantic v2 models, and lists, sets, tuples, dicts and unions of
+them. `enqueue` checks that every value would arrive unchanged and raises `SerializationError`
+otherwise, for example when a date is passed to a parameter without an annotation. The only
+exception: without a `tuple` annotation, a tuple arrives as a list.
+
+When you change the signature of a task, remember that the old messages are still in the queue.
+A message that does not fit becomes a dead letter right away.
 
 ## Failures
 
@@ -90,10 +109,27 @@ class Timing(Middleware):
         try:
             return await call_next(ctx)
         finally:
-            ctx.log.info("%.2fs", perf_counter() - start)
+            ctx.log.info("timing", seconds=perf_counter() - start)
 ```
 
-## Tests
+## Logs
+
+```bash
+kyuu run app:app --log-format console   # readable, colored in a terminal; the default
+kyuu run app:app --log-format json      # one JSON object per line
+```
+
+`ctx.log` is a [structlog](https://www.structlog.org) logger. Everything logged inside a task,
+including records of other libraries, carries `task_id`, `task`, `queue` and `attempt`:
+
+```json
+{"event": "charging", "task_id": "0b9d...", "task": "billing.charge", "queue": "billing.invoices", "attempt": 1, "invoice_id": 7, "level": "info", "logger": "kyuu.task.billing.charge", "timestamp": "2026-12-31T15:00:00Z"}
+```
+
+If you run the worker from your own code, kyuu writes to the standard `logging` module and changes
+no settings. Call `kyuu.configure_logging("json")` to get the same output as from the CLI.
+
+## Testing your tasks
 
 ```python
 with app.test_mode():  # an empty in-memory backend
@@ -114,14 +150,14 @@ Delivery is **at least once**: a task may run twice, so make tasks idempotent.
 - A sync task cannot be interrupted. After a timeout it is marked as failed, but its thread runs
   to the end.
 - Tasks are as durable as your Redis. Without AOF a Redis crash can lose recent ones.
-- Arguments are JSON: tuples arrive as lists, and dates or UUIDs have to be passed as strings.
 - Task results are not stored.
 
-Requires Python 3.11+ and Redis 6.2+.
+Requires Python 3.12+ and Redis 6.2+.
 
 ## Development
 
 ```bash
 uv sync
-uv run pytest -n auto   # needs redis-server in PATH
+uv run pytest                      # unit tests
+uv run pytest -m integration -n 4  # needs redis-server in PATH
 ```
