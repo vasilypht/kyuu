@@ -1,1 +1,127 @@
+<p align="center"><img src="assets/mascot.svg" width="240" alt="kyuu, a fox with a parcel"></p>
+
 # kyuu
+
+Typed task queues for Python: many queues in one app, async and sync.
+
+> Early development. The API may change and there is no release on PyPI yet.
+
+```python
+from kyuu import App
+
+app = App("redis://localhost")
+emails = app.queue("emails", concurrency=50)
+reports = app.queue("reports", concurrency=2)
+
+
+@emails.task
+async def send_email(user_id: int) -> None: ...
+
+
+@reports.task(timeout=600)
+def build_report(report_id: int) -> None: ...  # sync functions run in threads
+```
+
+```python
+await send_email.enqueue(42)  # arguments are checked by mypy and pyright
+build_report.enqueue_sync(7)  # no event loop needed: Django, Flask, scripts
+await send_email.options(delay=60).enqueue(42)  # in a minute
+await send_email(42)  # a plain call, no queue involved
+```
+
+```bash
+kyuu run app:app                                # all queues in one process
+kyuu run app:app --queues reports --workers 4   # or split them as you like
+```
+
+## Routers, lifespan and context
+
+A router knows nothing about the app and owns its resources. Workers start only the lifespans
+of the queues they serve, and code that only enqueues starts none.
+
+```python
+@dataclass
+class State:
+    payments: PaymentClient
+
+
+@asynccontextmanager
+async def lifespan():
+    async with PaymentClient() as client:
+        yield State(client)
+
+
+billing = Router("billing", lifespan=lifespan)
+invoices = billing.queue("invoices", concurrency=10)
+
+
+@invoices.task
+async def charge(ctx: Context[State], invoice_id: int) -> None:
+    ctx.log.info("attempt %s", ctx.attempt)
+    await ctx.state.payments.charge(invoice_id)
+
+
+app.include_router(billing)
+await charge.enqueue(1)  # queue "billing.invoices", task "billing.charge"
+```
+
+The context is optional: annotate the first parameter with `Context[...]` to receive it.
+`ctx.state` comes from the nearest router with a lifespan, `ctx.app_state` from the app.
+
+In a web app, call `await app.close()` on shutdown to close the connections that `enqueue` opened.
+
+## Failures
+
+- `Retry(max_attempts=3, delay=1, factor=2, max_delay=300)` can be set on the app, a router, a
+  queue or a task. The innermost one wins, and so does `timeout` (600 seconds by default).
+- `raise RetryLater(60)` picks the delay by hand, `raise Reject("why")` gives up at once.
+- Tasks that run out of attempts become dead letters. `kyuu dead app:app QUEUE` lists them and
+  `kyuu requeue app:app QUEUE` runs them again. `kyuu stats app:app` shows queue sizes.
+
+## Middleware
+
+```python
+class Timing(Middleware):
+    def on_enqueue(self, message: Message) -> None:
+        message.headers["request_id"] = request_id.get()
+
+    async def on_execute(self, ctx, call_next):  # around every attempt
+        start = perf_counter()
+        try:
+            return await call_next(ctx)
+        finally:
+            ctx.log.info("%.2fs", perf_counter() - start)
+```
+
+## Tests
+
+```python
+with app.test_mode():  # an empty in-memory backend
+    await send_email.enqueue(42)
+    await app.run_worker(burst=True)  # returns when nothing is ready to run
+```
+
+## What is guaranteed
+
+Delivery is **at least once**: a task may run twice, so make tasks idempotent.
+
+- A worker holds a task on a lease (30 seconds by default) and keeps renewing it. If the worker
+  dies, another one takes the task over after the lease expires. This counts as an attempt.
+- Blocking the event loop for longer than the lease stops the renewal, and the task may start a
+  second time elsewhere. Use a sync `def` for blocking code.
+- On SIGTERM a worker finishes running tasks for up to `--grace` seconds and returns the rest to
+  the queue.
+- A sync task cannot be interrupted. After a timeout it is marked as failed, but its thread runs
+  to the end.
+- Tasks are as durable as your Redis. Without AOF a Redis crash can lose recent ones.
+- Arguments are JSON: tuples arrive as lists, and dates or UUIDs have to be passed as strings.
+- Task results are not stored.
+
+Requires Python 3.11+ and Redis 6.2+.
+
+## Development
+
+```bash
+uv sync
+uv run pytest -n auto   # needs redis-server in PATH
+```
