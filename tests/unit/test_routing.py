@@ -11,6 +11,7 @@ from kyuu import (
     Router,
     SerializationError,
 )
+from kyuu.log import get_logger
 
 
 def test_direct_call_runs_the_function() -> None:
@@ -121,3 +122,39 @@ async def test_test_mode() -> None:
 def test_backoff() -> None:
     retry = Retry(delay=1, factor=2, max_delay=5, jitter=False)
     assert [retry.delay_after(n) for n in (1, 2, 3, 4, 10_000)] == [1, 2, 4, 5, 5]
+
+
+def test_result_ttl_comes_from_the_nearest_level() -> None:
+    app = App("memory://", result_ttl=100)
+    router = Router("r", result_ttl=None)
+    queue = router.queue("q", result_ttl=5)
+    app.include_router(router)
+
+    def f() -> None: ...
+
+    assert app.task(f).result_ttl == 100
+    assert router.task(f).result_ttl is None
+    assert queue.task(name="a")(f).result_ttl == 5
+    assert queue.task(name="b", result_ttl=1)(f).result_ttl == 1
+    assert App("memory://").task(f).result_ttl == 24 * 60 * 60
+    with pytest.raises(ConfigError, match="result_ttl must be positive"):
+        _ = queue.task(name="c", result_ttl=0)(f)
+
+
+def test_subtasks_outside_a_worker_explain_themselves() -> None:
+    ctx = Context[None](
+        id="1",
+        task="t",
+        queue="q",
+        attempt=1,
+        max_attempts=1,
+        enqueued_at=0,
+        args=[],
+        kwargs={},
+        headers={},
+        state=None,
+        app_state=None,
+        log=get_logger("test"),
+    )
+    with pytest.raises(RuntimeError, match="need a worker"):
+        _ = ctx.group()

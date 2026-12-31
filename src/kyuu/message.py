@@ -39,6 +39,12 @@ class Message:
         Number of the attempt this message asks for, from 1.
     enqueued_at : float
         Unix time of the first enqueueing, by the clock of the sender.
+    parent : str | None
+        Id of the task that has created this one.
+    keep_result : bool
+        Whether to record the outcome under the id. True for spawned subtasks.
+    result_ttl : float | None
+        Seconds to keep the outcome after the task finishes. None means forever.
     """
 
     task: str
@@ -49,6 +55,9 @@ class Message:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     attempt: int = 1
     enqueued_at: float = field(default_factory=time.time)
+    parent: str | None = None
+    keep_result: bool = False
+    result_ttl: float | None = None
 
     def dumps(self) -> str:
         """Encode the message for a backend.
@@ -63,7 +72,7 @@ class Message:
         SerializationError
             If a value has no JSON form, including NaN and infinity, which JSON lacks.
         """
-        body = {
+        body: dict[str, object] = {
             "v": FORMAT_VERSION,
             "id": self.id,
             "task": self.task,
@@ -74,6 +83,10 @@ class Message:
             "attempt": self.attempt,
             "enqueued_at": self.enqueued_at,
         }
+        if self.parent is not None:
+            body["parent"] = self.parent
+        if self.keep_result:
+            body |= {"keep_result": True, "result_ttl": self.result_ttl}
         try:
             return json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         except (TypeError, ValueError) as exc:
@@ -116,6 +129,10 @@ class Message:
             id=_field(fields, "id", str),
             attempt=_field(fields, "attempt", int),
             enqueued_at=float(_field(fields, "enqueued_at", (int, float))),
+            # Left out of the messages that do not need them.
+            parent=_field(fields, "parent", str) if "parent" in fields else None,
+            keep_result=fields.get("keep_result") is True,
+            result_ttl=None if fields.get("result_ttl") is None else float(_field(fields, "result_ttl", (int, float))),
         )
 
 

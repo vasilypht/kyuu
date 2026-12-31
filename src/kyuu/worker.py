@@ -29,12 +29,14 @@ from typing import TYPE_CHECKING, cast
 
 import structlog
 
-from .backends import Backend, Delivery
+from .backends import Backend, Delivery, Outcome
 from .context import Context
 from .errors import ConfigError, Reject, RetryLater, SerializationError
 from .log import get_logger
 from .message import Message
 from .routing import AnyTask, Queue, Router
+from .subtasks import Scope, current_task_id
+from .waiting import ResultWatcher, Slot, Slots
 
 if TYPE_CHECKING:
     from .app import App
@@ -48,6 +50,22 @@ _POLL_SECONDS = 0.5
 _SETTLE_PAUSES = (0.1, 0.5, 2.0)
 
 _MAX_FETCH_PAUSE = 30.0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Running:
+    """A delivery that is being processed.
+
+    Attributes
+    ----------
+    delivery : Delivery
+        The leased message.
+    slot : Slot
+        Its place in the concurrency of the queue.
+    """
+
+    delivery: Delivery
+    slot: Slot
 
 
 class Worker:
@@ -101,7 +119,8 @@ class Worker:
         self._stop: asyncio.Event = stop or asyncio.Event()
         self._consumer: str = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._states: dict[Router, object] = {}
-        self._running: dict[asyncio.Task[None], Delivery] = {}
+        self._running: dict[asyncio.Task[None], _Running] = {}
+        self._watcher: ResultWatcher = ResultWatcher(app.backend)
         self._pools: dict[Queue, ThreadPoolExecutor] = {}
         self._aborting: bool = False
 
@@ -112,7 +131,7 @@ class Worker:
         async with AsyncExitStack() as stack:
             await self._start_lifespans(stack)
             logger.info("worker started", worker=self._consumer, queues=[queue.name for queue in self._queues])
-            heartbeat = asyncio.create_task(self._heartbeat())
+            helpers = [asyncio.create_task(self._heartbeat()), asyncio.create_task(self._watcher.run())]
             loops = [asyncio.create_task(self._consume(queue)) for queue in self._queues]
             try:
                 _ = await asyncio.gather(*loops)
@@ -122,8 +141,9 @@ class Worker:
                 # the backend has already leased to this consumer.
                 _ = await asyncio.gather(*loops, return_exceptions=True)
                 await self._drain()
-                _ = heartbeat.cancel()
-                _ = await asyncio.gather(heartbeat, return_exceptions=True)
+                for helper in helpers:
+                    _ = helper.cancel()
+                _ = await asyncio.gather(*helpers, return_exceptions=True)
                 for pool in self._pools.values():
                     pool.shutdown(wait=False, cancel_futures=True)
                 await self._forget_consumer()
@@ -147,12 +167,24 @@ class Worker:
                     self._states[router] = self._states[router.parent] if router.parent else None
 
     async def _drain(self) -> None:
-        """Let running tasks finish, then return the late ones to their queues."""
+        """Let running tasks finish, then return the late ones to their queues.
+
+        Stops early when all that is left are parents waiting for subtasks. This worker takes no
+        new tasks, so waiting on would only delay the shutdown, and the next run of such a parent
+        attaches to the same subtasks.
+        """
         if not self._running:
             return
         logger.info("waiting for running tasks", count=len(self._running), grace=self._grace)
-        _, late = await asyncio.wait(list(self._running), timeout=self._grace)
-        if late:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._grace
+        while self._running and (left := deadline - loop.time()) > 0:
+            done, _ = await asyncio.wait(
+                list(self._running), timeout=min(left, _POLL_SECONDS), return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done and all(entry.slot.suspended for entry in self._running.values()):
+                break
+        if late := [job for job in self._running if not job.done()]:
             logger.warning("returning unfinished tasks to their queues", count=len(late))
             self._aborting = True
             for job in late:
@@ -172,7 +204,7 @@ class Worker:
         while True:
             # Three times per lease, so that one lost renewal does no harm.
             await asyncio.sleep(self._lease / 3)
-            if deliveries := list(self._running.values()):
+            if deliveries := [entry.delivery for entry in self._running.values()]:
                 try:
                     await self._backend.extend(deliveries)
                 except Exception:
@@ -188,18 +220,17 @@ class Worker:
         queue : Queue
             Queue to serve.
         """
-        mine: set[asyncio.Task[None]] = set()
+        slots = Slots(queue.concurrency)
         failures = 0
         while not self._stop.is_set():
-            free = queue.concurrency - len(mine)
-            if free == 0:
-                await self._wait_slot(mine)
+            if slots.free == 0:
+                await self._wait_slot(slots)
                 continue
             try:
                 deliveries = await self._backend.fetch(
                     queue.name,
                     self._consumer,
-                    limit=free,
+                    limit=slots.free,
                     wait=0.01 if self._burst else _POLL_SECONDS,
                     lease=self._lease,
                 )
@@ -216,23 +247,24 @@ class Worker:
                 continue
             failures = 0
             for delivery in deliveries:
-                job = asyncio.create_task(self._process(queue, delivery))
-                mine.add(job)
-                self._running[job] = delivery
-                job.add_done_callback(mine.discard)
+                slot = Slot(slots)
+                job = asyncio.create_task(self._process(queue, delivery, slot))
+                self._running[job] = _Running(delivery, slot)
                 job.add_done_callback(self._on_finished)
 
-    async def _wait_slot(self, jobs: set[asyncio.Task[None]]) -> None:
-        """Wait until one of the tasks finishes or the worker stops.
+    async def _wait_slot(self, slots: Slots) -> None:
+        """Wait until a task finishes or starts waiting for subtasks, or the worker stops.
 
         Parameters
         ----------
-        jobs : set[asyncio.Task[None]]
-            Tasks that fill the queue's concurrency.
+        slots : Slots
+            Slots of the queue, all occupied.
         """
-        stopping = asyncio.create_task(self._stop.wait())
-        _ = await asyncio.wait([*jobs, stopping], return_when=asyncio.FIRST_COMPLETED)
-        _ = stopping.cancel()
+        slots.freed.clear()
+        events = [asyncio.create_task(event.wait()) for event in (slots.freed, self._stop)]
+        _ = await asyncio.wait(events, return_when=asyncio.FIRST_COMPLETED)
+        for event in events:
+            _ = event.cancel()
 
     async def _is_idle(self) -> bool:
         """Check whether a burst worker may stop.
@@ -256,14 +288,15 @@ class Worker:
         job : asyncio.Task[None]
             The asyncio task of a delivery.
         """
-        _ = self._running.pop(job, None)
+        if entry := self._running.pop(job, None):
+            entry.slot.release()
         if not job.cancelled() and (exc := job.exception()):
             # The lease will expire and the task will be delivered again.
             logger.error("could not record the result of a task", exc_info=exc)
 
     # --- executing ---
 
-    async def _process(self, queue: Queue, delivery: Delivery) -> None:
+    async def _process(self, queue: Queue, delivery: Delivery, slot: Slot) -> None:
         """Run one attempt and record its outcome in the backend.
 
         Parameters
@@ -272,6 +305,8 @@ class Worker:
             Queue the delivery came from.
         delivery : Delivery
             The leased message.
+        slot : Slot
+            Place of this attempt. Released by the caller.
         """
         try:
             message = Message.loads(delivery.payload)
@@ -287,6 +322,9 @@ class Worker:
         _ = structlog.contextvars.bind_contextvars(
             task_id=message.id, task=message.task, queue=message.queue, attempt=message.attempt
         )
+        if message.parent is not None:
+            _ = structlog.contextvars.bind_contextvars(parent_id=message.parent)
+        _ = current_task_id.set(message.id)
         started = time.monotonic()
         task = self._tasks.get(message.task)
         retry = task.retry if task else queue.effective_retry
@@ -295,14 +333,15 @@ class Worker:
             logger.error("task lost its worker too many times")
             error = "the worker was lost while running the last attempt"
             message.attempt -= 1
-            await self._settle(lambda: self._backend.bury(delivery, message.dumps(), error))
+            await self._bury(delivery, message, error)
             return
 
         try:
             if task is None:
                 # Usually a rolling deploy: a newer worker may know the task.
                 raise ConfigError(f"unknown task {message.task!r}")
-            _ = await self._execute(queue, task, message, limit)
+            await slot.acquire()
+            result = await self._execute(queue, task, message, limit, slot)
         except asyncio.CancelledError as exc:
             if self._aborting:  # not the fault of the task, so the attempt is not spent
                 await self._settle(lambda: self._backend.retry(delivery, message.dumps(), 0))
@@ -311,14 +350,16 @@ class Worker:
         except Reject as exc:
             error = f"rejected: {exc}"
             logger.warning("task rejected", reason=str(exc))
-            await self._settle(lambda: self._backend.bury(delivery, message.dumps(), error))
+            await self._bury(delivery, message, error)
         except RetryLater as exc:
             await self._fail(delivery, message, limit, exc.delay, exc)
         except Exception as exc:
             await self._fail(delivery, message, limit, retry.delay_after(message.attempt), exc)
         else:
             logger.info("task succeeded", duration=round(time.monotonic() - started, 3))
-            await self._settle(lambda: self._backend.ack(delivery))
+            outcome = None if result is None else Outcome(message.id, result, message.result_ttl)
+            await self._settle(lambda: self._backend.ack(delivery, outcome))
+            self._watcher.check_now()
 
     async def _fail(self, delivery: Delivery, message: Message, limit: int, delay: float, exc: BaseException) -> None:
         """Schedule the next attempt, or bury the task if there are none left.
@@ -341,11 +382,27 @@ class Worker:
         details: dict[str, object] = {"error": str(exc)} if planned else {"exc_info": exc}
         if message.attempt >= limit:
             logger.error("task failed, no attempts left", max_attempts=limit, **details)
-            await self._settle(lambda: self._backend.bury(delivery, message.dumps(), error))
+            await self._bury(delivery, message, error)
             return
         logger.warning("task failed, will retry", retry_in=round(delay, 1), **details)
         again = dataclasses.replace(message, attempt=message.attempt + 1)
         await self._settle(lambda: self._backend.retry(delivery, again.dumps(), delay))
+
+    async def _bury(self, delivery: Delivery, message: Message, error: str) -> None:
+        """Move a task to the dead letters and tell its parent, if there is one waiting.
+
+        Parameters
+        ----------
+        delivery : Delivery
+            Delivery of the last attempt.
+        message : Message
+            Its message.
+        error : str
+            Why the task failed.
+        """
+        outcome = Outcome(message.id, error, message.result_ttl) if message.keep_result else None
+        await self._settle(lambda: self._backend.bury(delivery, message.dumps(), error, outcome))
+        self._watcher.check_now()
 
     async def _settle(self, operation: Callable[[], Awaitable[bool | None]]) -> None:
         """Record an outcome, surviving a short outage of the backend.
@@ -369,7 +426,9 @@ class Worker:
         if result is False:
             logger.warning("lease lost, another worker has taken the task over")
 
-    async def _execute(self, queue: Queue, task: AnyTask, message: Message, max_attempts: int) -> object:
+    async def _execute(
+        self, queue: Queue, task: AnyTask, message: Message, max_attempts: int, slot: Slot
+    ) -> str | None:
         """Call the function of a task through its middleware, within its timeout.
 
         Parameters
@@ -382,16 +441,19 @@ class Worker:
             Its message.
         max_attempts : int
             Value for the context.
+        slot : Slot
+            Place of the attempt, given away while it waits for subtasks.
 
         Returns
         -------
-        object
-            Result of the function.
+        str | None
+            Encoded result, or None if nobody needs it.
 
         Raises
         ------
         Reject
-            If the arguments do not fit the function: they will not fit next time either.
+            If the arguments do not fit the function or the result cannot be sent: they will not
+            fit next time either.
         TimeoutError
             If it takes too long. The thread of a sync function runs on.
         """
@@ -414,6 +476,8 @@ class Worker:
             state=self._states.get(task.home.router),
             app_state=self._states.get(self._app),
             log=get_logger(f"kyuu.task.{message.task}"),
+            parent=message.parent,
+            scope=Scope(message.id, self._backend, self._watcher.wait, slot),
         )
 
         async def call(ctx: Context[object]) -> object:
@@ -440,8 +504,18 @@ class Worker:
         handler: Callable[[Context[object]], Awaitable[object]] = call
         for middleware in reversed(task.middleware_chain()):
             handler = functools.partial(middleware.on_execute, call_next=handler)
-        async with asyncio.timeout(task.timeout):
-            return await handler(context)
+        async with asyncio.timeout(task.timeout) as limit:
+            slot.timeout = limit
+            try:
+                result = await handler(context)
+            finally:
+                slot.timeout = None
+        if not message.keep_result:
+            return None
+        try:
+            return task.codec.dump_result(result)
+        except SerializationError as exc:
+            raise Reject(str(exc)) from exc
 
     def _pool(self, queue: Queue) -> ThreadPoolExecutor:
         """Return the threads for sync tasks of a queue, as many as its concurrency.

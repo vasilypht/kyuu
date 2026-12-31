@@ -23,6 +23,7 @@ from .errors import ConfigError, NotBoundError, SerializationError
 from .message import JSONValue, Message
 from .middleware import Middleware
 from .retry import Retry
+from .subtasks import current_task_id
 
 if TYPE_CHECKING:
     from .app import App
@@ -51,6 +52,7 @@ UNSET: Final = Unset()
 DEFAULT_RETRY = Retry()
 DEFAULT_TIMEOUT = 600.0
 DEFAULT_CONCURRENCY = 10
+DEFAULT_RESULT_TTL = 24 * 60 * 60.0
 
 _NAME = re.compile(r"[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*")
 
@@ -78,6 +80,29 @@ def _check_name(kind: str, name: str) -> str:
     if not _NAME.fullmatch(name):
         raise ConfigError(f"invalid {kind} {name!r}: use letters, digits, '_' and '-', separated by dots")
     return name
+
+
+def _check_ttl[V: float | Unset | None](value: V) -> V:
+    """Reject a lifetime that would delete a result before anybody reads it.
+
+    Parameters
+    ----------
+    value : V
+        Seconds, None, or not set.
+
+    Returns
+    -------
+    V
+        The same value.
+
+    Raises
+    ------
+    ConfigError
+        If the number is not positive.
+    """
+    if isinstance(value, int | float) and value <= 0:
+        raise ConfigError(f"result_ttl must be positive, got {value}; None keeps results forever")
+    return value
 
 
 def _first_set[V](values: Iterable[V | Unset], default: V) -> V:
@@ -165,6 +190,9 @@ class Task[**C, **P, T]:
         Retry policy, inherited when unset.
     timeout : float | None | Unset
         Seconds one attempt may take, None for no limit, inherited when unset.
+    result_ttl : float | None | Unset
+        Seconds to keep the result when the task runs as a subtask, None for no limit, inherited
+        when unset.
     middlewares : Sequence[Middleware]
         Innermost middleware.
 
@@ -192,6 +220,7 @@ class Task[**C, **P, T]:
         name: str | None = None,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036 - "a number, no limit, or not set"
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> None:
         super().__init__()
@@ -202,6 +231,7 @@ class Task[**C, **P, T]:
         self.is_async: Final[bool] = inspect.iscoroutinefunction(fn)
         self._retry: Retry | Unset = retry
         self._timeout: float | Unset | None = timeout
+        self._result_ttl: float | Unset | None = _check_ttl(result_ttl)
         self.middlewares: Final[tuple[Middleware, ...]] = tuple(middlewares)
         signature = inspect.signature(fn)
         if self.takes_context:
@@ -257,6 +287,11 @@ class Task[**C, **P, T]:
     def timeout(self) -> float | None:
         """Time limit in effect, in seconds. None means no limit."""
         return _first_set([self._timeout], self.home.effective_timeout)
+
+    @property
+    def result_ttl(self) -> float | None:
+        """Lifetime of results in effect, in seconds. None means no limit."""
+        return _first_set([self._result_ttl], self.home.effective_result_ttl)
 
     def middleware_chain(self) -> list[Middleware]:
         """Collect the middleware that applies to this task.
@@ -396,8 +431,8 @@ class Call[**P]:
         self._queue: Queue = queue or task.home
         self._headers: dict[str, str] = dict(headers or {})
 
-    def _prepare(self, args: Sequence[object], kwargs: Mapping[str, object]) -> "tuple[App, Message, str]":
-        """Build the message and pass it through the middleware.
+    def _build(self, args: Sequence[object], kwargs: Mapping[str, object]) -> "tuple[App, Message]":
+        """Build the message without passing it through the middleware.
 
         Parameters
         ----------
@@ -408,8 +443,8 @@ class Call[**P]:
 
         Returns
         -------
-        tuple[App, Message, str]
-            The app to send with, the message, and its encoded form.
+        tuple[App, Message]
+            The app to send with, and the message.
 
         Raises
         ------
@@ -426,10 +461,57 @@ class Call[**P]:
             args=json_args,
             kwargs=json_kwargs,
             headers=dict(self._headers),
+            parent=current_task_id.get(),
         )
+        return app, message
+
+    def _finish(self, message: Message) -> str:
+        """Pass a message through the middleware and encode it.
+
+        Parameters
+        ----------
+        message : Message
+            The message. Middleware may change it.
+
+        Returns
+        -------
+        str
+            Text for the backend.
+        """
         for middleware in self._task.middleware_chain():
             middleware.on_enqueue(message)
-        return app, message, message.dumps()
+        return message.dumps()
+
+    def build_child(
+        self,
+        args: Sequence[object],
+        kwargs: Mapping[str, object],
+        choose_id: Callable[[list[JSONValue], dict[str, JSONValue]], str],
+        result_ttl: float | None,
+    ) -> tuple[Message, str]:
+        """Build a message for a subtask, whose outcome is recorded.
+
+        Parameters
+        ----------
+        args : Sequence[object]
+            Positional arguments.
+        kwargs : Mapping[str, object]
+            Keyword arguments.
+        choose_id : Callable[[list[JSONValue], dict[str, JSONValue]], str]
+            Derives the id from the encoded arguments.
+        result_ttl : float | None
+            Seconds to keep the outcome. None uses the setting of the task.
+
+        Returns
+        -------
+        tuple[Message, str]
+            The message and its encoded form.
+        """
+        _, message = self._build(args, kwargs)
+        message.id = choose_id(message.args, message.kwargs)
+        message.keep_result = True
+        message.result_ttl = self._task.result_ttl if result_ttl is None else _check_ttl(result_ttl)
+        return message, self._finish(message)
 
     async def enqueue(self, *args: P.args, **kwargs: P.kwargs) -> Job:
         """Send the task. See :meth:`Task.enqueue`.
@@ -446,7 +528,8 @@ class Call[**P]:
         Job
             Handle of the new task.
         """
-        app, message, payload = self._prepare(args, kwargs)
+        app, message = self._build(args, kwargs)
+        payload = self._finish(message)
         await app.backend.enqueue(message.queue, payload, self._delay)
         return Job(message.id, message.task, message.queue)
 
@@ -465,7 +548,8 @@ class Call[**P]:
         Job
             Handle of the new task.
         """
-        app, message, payload = self._prepare(args, kwargs)
+        app, message = self._build(args, kwargs)
+        payload = self._finish(message)
         app.backend.enqueue_sync(message.queue, payload, self._delay)
         return Job(message.id, message.task, message.queue)
 
@@ -496,6 +580,8 @@ class Queue:
         Default retry policy of its tasks.
     timeout : float | None | Unset
         Default time limit of its tasks.
+    result_ttl : float | None | Unset
+        Default lifetime of the results of its tasks.
     middlewares : Sequence[Middleware]
         Middleware of its tasks.
 
@@ -526,6 +612,7 @@ class Queue:
         concurrency: int = DEFAULT_CONCURRENCY,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> None:
         super().__init__()
@@ -536,6 +623,7 @@ class Queue:
         self.concurrency: Final[int] = concurrency
         self._retry: Retry | Unset = retry
         self._timeout: float | Unset | None = timeout
+        self._result_ttl: float | Unset | None = _check_ttl(result_ttl)
         self.middlewares: Final[tuple[Middleware, ...]] = tuple(middlewares)
         self.tasks: Final[list[AnyTask]] = []
 
@@ -566,6 +654,12 @@ class Queue:
         inherited = (router.timeout for router in self.router.lineage())
         return _first_set([self._timeout, *inherited], DEFAULT_TIMEOUT)
 
+    @property
+    def effective_result_ttl(self) -> float | None:
+        """Lifetime of results in seconds for tasks that do not set their own."""
+        inherited = (router.result_ttl for router in self.router.lineage())
+        return _first_set([self._result_ttl, *inherited], DEFAULT_RESULT_TTL)
+
     @overload
     def task[S, **P, T](
         self, fn: Callable[Concatenate[Context[S], P], T], /
@@ -580,6 +674,7 @@ class Queue:
         name: str | None = None,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> TaskDecorator: ...
 
@@ -591,6 +686,7 @@ class Queue:
         name: str | None = None,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> object:
         """Register a function, as ``@queue.task`` or ``@queue.task(timeout=60)``.
@@ -605,6 +701,9 @@ class Queue:
             Retry policy, inherited when unset.
         timeout : float | None | Unset
             Seconds one attempt may take, None for no limit, inherited when unset.
+        result_ttl : float | None | Unset
+            Seconds to keep the result when the task runs as a subtask, None for no limit,
+            inherited when unset.
         middlewares : Sequence[Middleware]
             Middleware of this task only.
 
@@ -627,7 +726,9 @@ class Queue:
             AnyTask
                 The task.
             """
-            task: AnyTask = Task(fn, self, name=name, retry=retry, timeout=timeout, middlewares=middlewares)
+            task: AnyTask = Task(
+                fn, self, name=name, retry=retry, timeout=timeout, result_ttl=result_ttl, middlewares=middlewares
+            )
             self.tasks.append(task)
             return task
 
@@ -650,6 +751,8 @@ class Router:
         Default retry policy of all tasks below.
     timeout : float | None | Unset
         Default time limit of all tasks below.
+    result_ttl : float | None | Unset
+        Default lifetime of the results of all tasks below.
 
     Attributes
     ----------
@@ -662,6 +765,8 @@ class Router:
     retry : Retry | Unset
         The same as the parameter.
     timeout : float | None | Unset
+        The same as the parameter.
+    result_ttl : float | None | Unset
         The same as the parameter.
     parent : Router | None
         Router this one is included into.
@@ -680,6 +785,7 @@ class Router:
         middlewares: Sequence[Middleware] = (),
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
     ) -> None:
         super().__init__()
         self.prefix: str = _check_name("prefix", prefix) if prefix else ""
@@ -687,6 +793,7 @@ class Router:
         self.middlewares: tuple[Middleware, ...] = tuple(middlewares)
         self.retry: Retry | Unset = retry
         self.timeout: float | Unset | None = timeout
+        self.result_ttl: float | Unset | None = _check_ttl(result_ttl)
         self.parent: Router | None = None
         self.routers: list[Router] = []
         self._queues: dict[str, Queue] = {}
@@ -698,6 +805,7 @@ class Router:
         concurrency: int = DEFAULT_CONCURRENCY,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> Queue:
         """Declare a queue.
@@ -712,6 +820,9 @@ class Router:
             Default retry policy of its tasks.
         timeout : float | None | Unset
             Default time limit of its tasks.
+        result_ttl : float | None | Unset
+            Seconds to keep the result when the task runs as a subtask, None for no limit,
+            inherited when unset.
         middlewares : Sequence[Middleware]
             Middleware of its tasks.
 
@@ -727,7 +838,15 @@ class Router:
         """
         if name in self._queues:
             raise ConfigError(f"queue {name!r} is already defined in this router")
-        queue = Queue(self, name, concurrency=concurrency, retry=retry, timeout=timeout, middlewares=middlewares)
+        queue = Queue(
+            self,
+            name,
+            concurrency=concurrency,
+            retry=retry,
+            timeout=timeout,
+            result_ttl=result_ttl,
+            middlewares=middlewares,
+        )
         self._queues[name] = queue
         return queue
 
@@ -750,6 +869,7 @@ class Router:
         name: str | None = None,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> TaskDecorator: ...
 
@@ -761,6 +881,7 @@ class Router:
         name: str | None = None,
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
         middlewares: Sequence[Middleware] = (),
     ) -> object:
         """Register a function in the ``default`` queue of this router. See :meth:`Queue.task`.
@@ -775,6 +896,9 @@ class Router:
             Retry policy, inherited when unset.
         timeout : float | None | Unset
             Seconds one attempt may take, None for no limit, inherited when unset.
+        result_ttl : float | None | Unset
+            Seconds to keep the result when the task runs as a subtask, None for no limit,
+            inherited when unset.
         middlewares : Sequence[Middleware]
             Middleware of this task only.
 
@@ -783,7 +907,9 @@ class Router:
         object
             The task, or a decorator that creates it. See the overloads for exact types.
         """
-        decorator = self.default.task(name=name, retry=retry, timeout=timeout, middlewares=middlewares)
+        decorator = self.default.task(
+            name=name, retry=retry, timeout=timeout, result_ttl=result_ttl, middlewares=middlewares
+        )
         return decorator if fn is None else decorator(fn)
 
     def include_router(self, router: "Router") -> None:

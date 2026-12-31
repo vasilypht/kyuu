@@ -472,8 +472,9 @@ def _resolve_hints(fn: Callable[..., object], signature: inspect.Signature) -> d
         return typing.get_type_hints(fn, include_extras=True)
     except Exception:  # an annotation may raise anything; keep the ones that do work
         found: dict[str, object] = {}
-        for name, parameter in signature.parameters.items():
-            hint: object = parameter.annotation
+        declared: dict[str, object] = {name: p.annotation for name, p in signature.parameters.items()}
+        declared["return"] = signature.return_annotation
+        for name, hint in declared.items():
             if isinstance(hint, str):
                 try:
                     # The source of the task itself, never text from a message.
@@ -499,12 +500,15 @@ class _Plan:
         Annotations by name.
     extra : object
         Annotation of ``**kwargs``.
+    result : object
+        Annotation of the returned value.
     """
 
     positional: list[tuple[str, object]]
     rest: tuple[str, object]
     named: dict[str, object]
     extra: object
+    result: object
 
 
 class Codec:
@@ -548,10 +552,10 @@ class Codec:
                 named[name] = hint
                 if parameter.kind is not parameter.KEYWORD_ONLY:
                     positional.append((name, hint))
-        return _Plan(positional, rest, named, extra)
+        return _Plan(positional, rest, named, extra, hints.get("return", object))
 
     def _slot(self, index: int) -> tuple[str, object]:
-        """Find the parameter of a positional argument.
+        """Describe the parameter of a positional argument.
 
         Parameters
         ----------
@@ -561,10 +565,11 @@ class Codec:
         Returns
         -------
         tuple[str, object]
-            Name and annotation.
+            Text for error messages, and the annotation.
         """
         positional = self._plan.positional
-        return positional[index] if index < len(positional) else self._plan.rest
+        name, hint = positional[index] if index < len(positional) else self._plan.rest
+        return _argument(name), hint
 
     def dump(
         self, args: Sequence[object], kwargs: Mapping[str, object]
@@ -591,7 +596,7 @@ class Codec:
         plan = self._plan
         return (
             [_dump(*self._slot(index), value) for index, value in enumerate(args)],
-            {name: _dump(name, plan.named.get(name, plan.extra), value) for name, value in kwargs.items()},
+            {name: _dump(_argument(name), plan.named.get(name, plan.extra), value) for name, value in kwargs.items()},
         )
 
     def load(
@@ -619,26 +624,82 @@ class Codec:
         plan = self._plan
         return (
             [_load(*self._slot(index), value) for index, value in enumerate(args)],
-            {name: _load(name, plan.named.get(name, plan.extra), value) for name, value in kwargs.items()},
+            {name: _load(_argument(name), plan.named.get(name, plan.extra), value) for name, value in kwargs.items()},
         )
 
+    def dump_result(self, value: object) -> str:
+        """Encode what the function has returned.
 
-def _dump(name: str, hint: object, value: object) -> JSONValue:
-    """Encode one argument and check that it decodes to the same value.
+        Parameters
+        ----------
+        value : object
+            The returned value.
+
+        Returns
+        -------
+        str
+            JSON text.
+
+        Raises
+        ------
+        SerializationError
+            If the value is not supported or would arrive changed.
+        """
+        return json.dumps(_dump("result", self._plan.result, value), ensure_ascii=False, separators=(",", ":"))
+
+    def load_result(self, payload: str) -> object:
+        """Decode a result in the process that waits for it.
+
+        Parameters
+        ----------
+        payload : str
+            What :meth:`dump_result` returned.
+
+        Returns
+        -------
+        object
+            The value.
+
+        Raises
+        ------
+        SerializationError
+            If it does not fit the return annotation.
+        """
+        return _load("result", self._plan.result, cast("JSONValue", json.loads(payload)))
+
+
+def _argument(name: str) -> str:
+    """Describe an argument in an error message.
 
     Parameters
     ----------
     name : str
-        Parameter name, used only in error messages.
+        Parameter name.
+
+    Returns
+    -------
+    str
+        For example ``argument 'url'``.
+    """
+    return f"argument {name!r}"
+
+
+def _dump(what: str, hint: object, value: object) -> JSONValue:
+    """Encode a value and check that it decodes to the same value.
+
+    Parameters
+    ----------
+    what : str
+        What is converted, used only in error messages.
     hint : object
         Its annotation.
     value : object
-        The argument.
+        The value.
 
     Returns
     -------
     JSONValue
-        The encoded argument.
+        The encoded value.
 
     Raises
     ------
@@ -648,32 +709,31 @@ def _dump(name: str, hint: object, value: object) -> JSONValue:
     try:
         encoded = encode(value)
     except SerializationError as exc:
-        raise SerializationError(f"argument {name!r}: {exc}") from None
-    received = _load(name, hint, encoded)
+        raise SerializationError(f"{what}: {exc}") from None
+    received = _load(what, hint, encoded)
     if not _same(value, received):
         raise SerializationError(
-            f"argument {name!r}: {value!r} would arrive in the worker as {received!r}; "
-            + "make the annotation of the parameter match the value"
+            f"{what}: {value!r} would arrive in the worker as {received!r}; " + "make the annotation match the value"
         )
     return encoded
 
 
-def _load(name: str, hint: object, value: JSONValue) -> object:
-    """Decode one argument.
+def _load(what: str, hint: object, value: JSONValue) -> object:
+    """Decode a value.
 
     Parameters
     ----------
-    name : str
-        Parameter name, used only in error messages.
+    what : str
+        What is converted, used only in error messages.
     hint : object
         Its annotation.
     value : JSONValue
-        The encoded argument.
+        The encoded value.
 
     Returns
     -------
     object
-        The value for the call.
+        The restored value.
 
     Raises
     ------
@@ -683,4 +743,4 @@ def _load(name: str, hint: object, value: JSONValue) -> object:
     try:
         return decode(hint, value)
     except (ValueError, TypeError) as exc:
-        raise SerializationError(f"argument {name!r} does not fit {hint!r}: {exc}") from exc
+        raise SerializationError(f"{what} does not fit {hint!r}: {exc}") from exc

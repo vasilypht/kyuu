@@ -11,6 +11,7 @@ is leased to a consumer and goes to another one when the lease expires::
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(slots=True, frozen=True)
@@ -82,6 +83,41 @@ class Stats:
     dead: int
 
 
+@dataclass(slots=True, frozen=True)
+class Record:
+    """What is known about a payload that was stored by :meth:`Backend.spawn`.
+
+    Attributes
+    ----------
+    status : Literal["pending", "succeeded", "failed"]
+        Pending until the payload is acknowledged or buried.
+    payload : str
+        The result or the error. Empty while pending.
+    """
+
+    status: Literal["pending", "succeeded", "failed"]
+    payload: str
+
+
+@dataclass(slots=True, frozen=True)
+class Outcome:
+    """What to write into a record when its payload is finished.
+
+    Attributes
+    ----------
+    id : str
+        Id of the record.
+    payload : str
+        The result or the error.
+    ttl : float | None
+        Seconds to keep the record from now on. None means forever.
+    """
+
+    id: str
+    payload: str
+    ttl: float | None
+
+
 class Backend(ABC):
     """Storage of queues. Queues appear on first use."""
 
@@ -150,13 +186,53 @@ class Backend(ABC):
         """
 
     @abstractmethod
-    async def ack(self, delivery: Delivery) -> None:
+    async def spawn(self, queue: str, payload: str, record_id: str, delay: float = 0) -> bool:
+        """Atomically store a payload and a pending record, unless the work is done or under way.
+
+        Parameters
+        ----------
+        queue : str
+            Queue name. Records belong to a queue as well.
+        payload : str
+            Text to store.
+        record_id : str
+            Id of the record.
+        delay : float
+            Seconds before the payload may be fetched.
+
+        Returns
+        -------
+        bool
+            False, with nothing changed, if there is a pending or succeeded record.
+        """
+
+    @abstractmethod
+    async def records(self, queue: str, ids: list[str]) -> list[Record | None]:
+        """Read records.
+
+        Parameters
+        ----------
+        queue : str
+            Queue name.
+        ids : list[str]
+            Ids of the records.
+
+        Returns
+        -------
+        list[Record | None]
+            In the order of `ids`. None for a record that has expired or never existed.
+        """
+
+    @abstractmethod
+    async def ack(self, delivery: Delivery, outcome: Outcome | None = None) -> None:
         """Forget a finished payload, even if the lease was lost: the work is done.
 
         Parameters
         ----------
         delivery : Delivery
             What has finished.
+        outcome : Outcome | None
+            Record to mark as succeeded in the same step.
         """
 
     @abstractmethod
@@ -179,7 +255,7 @@ class Backend(ABC):
         """
 
     @abstractmethod
-    async def bury(self, delivery: Delivery, payload: str, error: str) -> bool:
+    async def bury(self, delivery: Delivery, payload: str, error: str, outcome: Outcome | None = None) -> bool:
         """Atomically move a delivery to the dead letters.
 
         Parameters
@@ -190,6 +266,8 @@ class Backend(ABC):
             Text to keep.
         error : str
             Why it failed.
+        outcome : Outcome | None
+            Record to mark as failed in the same step.
 
         Returns
         -------
@@ -230,7 +308,7 @@ class Backend(ABC):
         """
 
     @abstractmethod
-    async def revive(self, queue: str, dead_id: str, payload: str) -> bool:
+    async def revive(self, queue: str, dead_id: str, payload: str, record_id: str | None = None) -> bool:
         """Atomically move a dead letter back to the queue.
 
         Parameters
@@ -241,6 +319,8 @@ class Backend(ABC):
             Id of the letter.
         payload : str
             Text to enqueue instead of the stored one.
+        record_id : str | None
+            Record to mark as pending in the same step.
 
         Returns
         -------

@@ -2,10 +2,6 @@
 
 What is planned, most important first. Not a promise: the order changes with what users need.
 
-## Now
-
-- **Subtasks.** Create tasks from a running task, linked to it, and wait for their results.
-
 ## Next
 
 - **Priorities.** Urgent tasks overtake the ones that already wait. To decide:

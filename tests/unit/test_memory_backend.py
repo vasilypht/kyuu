@@ -1,5 +1,6 @@
 import pytest
 from contracts.backend import Advance, BackendContract
+from contracts.subtasks import SubtasksContract
 from contracts.worker import WorkerContract
 
 from kyuu import MemoryBackend
@@ -39,4 +40,8 @@ class TestMemoryBackend(BackendContract):
 
 
 class TestWorkerOnMemory(WorkerContract):
+    pass
+
+
+class TestSubtasksOnMemory(SubtasksContract):
     pass

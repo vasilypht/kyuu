@@ -29,6 +29,8 @@ class App(Router):
         Default retry policy of all tasks.
     timeout : float | None | Unset
         Default time limit of all tasks.
+    result_ttl : float | None | Unset
+        Default lifetime of the results of subtasks.
 
     Attributes
     ----------
@@ -46,8 +48,11 @@ class App(Router):
         middlewares: Sequence[Middleware] = (),
         retry: Retry | Unset = UNSET,
         timeout: float | None | Unset = UNSET,  # noqa: RUF036
+        result_ttl: float | None | Unset = UNSET,  # noqa: RUF036
     ) -> None:
-        super().__init__(lifespan=lifespan, middlewares=middlewares, retry=retry, timeout=timeout)
+        super().__init__(
+            lifespan=lifespan, middlewares=middlewares, retry=retry, timeout=timeout, result_ttl=result_ttl
+        )
         self.backend: Backend = from_url(backend) if isinstance(backend, str) else backend
 
     @override
@@ -168,7 +173,8 @@ class App(Router):
             if ids is not None and letter.id not in ids:
                 continue
             message = dataclasses.replace(Message.loads(letter.payload), attempt=1)
-            moved += await self.backend.revive(queue, letter.id, message.dumps())
+            record = message.id if message.keep_result else None
+            moved += await self.backend.revive(queue, letter.id, message.dumps(), record)
         return moved
 
     @contextmanager

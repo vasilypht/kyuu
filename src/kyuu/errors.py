@@ -40,3 +40,48 @@ class RetryLater(KyuuError):
 
 class Reject(KyuuError):
     """Raise inside a task to send it to the dead letters without more attempts."""
+
+
+class ChildFailed(KyuuError):
+    """A subtask ran out of attempts or was rejected.
+
+    Parameters
+    ----------
+    id : str
+        Id of the subtask.
+    task : str
+        Its full name.
+    error : str
+        Why it failed, usually a traceback.
+
+    Attributes
+    ----------
+    id : str
+        Id of the subtask.
+    task : str
+        Its full name.
+    error : str
+        The same text as in its dead letter.
+    """
+
+    def __init__(self, id: str, task: str, error: str) -> None:
+        lines = error.strip().splitlines()
+        super().__init__(f"subtask {task} ({id}) failed: {lines[-1] if lines else 'unknown error'}")
+        self.id: str = id
+        self.task: str = task
+        self.error: str = error
+
+
+class ResultExpired(KyuuError):
+    """The result of a subtask is not stored any more.
+
+    Parameters
+    ----------
+    id : str
+        Id of the subtask.
+    task : str
+        Its full name.
+    """
+
+    def __init__(self, id: str, task: str) -> None:
+        super().__init__(f"the result of subtask {task} ({id}) is gone; increase result_ttl to keep it longer")

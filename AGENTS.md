@@ -16,6 +16,7 @@ kyuu is an open source Python library of typed task queues: many queues in one a
 | --- | --- |
 | `src/kyuu/routing.py` | The public API for declaring work: routers, queues, tasks, `enqueue`. |
 | `src/kyuu/worker.py` | Fetching, running, retries, heartbeats, shutdown. |
+| `src/kyuu/subtasks.py`, `src/kyuu/waiting.py` | Creating subtasks; waiting for them without blocking a queue. |
 | `src/kyuu/backends/` | `base.py` is the contract; one module per storage. |
 | `src/kyuu/codec.py` | Conversion of task arguments to JSON and back. |
 | `tests/contracts/` | Test cases that every backend has to pass. |
@@ -41,6 +42,8 @@ kyuu is an open source Python library of typed task queues: many queues in one a
 - The CLI uses argparse: Typer would become a dependency of everyone who only needs the library.
 - Delivery is at least once. Do not promise or imply exactly once.
 - Messages are plain JSON without type tags, and the format is versioned (`FORMAT_VERSION`): old and new workers run side by side during a deploy.
+- Results are stored only for subtasks created with `spawn`, for a day by default (`result_ttl`).
+- A repeated parent attaches to its pending and finished subtasks and restarts the failed ones.
 - kyuu does not change global logging or structlog settings unless `configure_logging` is called.
 - Monitoring means Prometheus metrics and a ready Grafana dashboard, not a web interface of our own.
 - Methods marked `@override` have no docstring when they add nothing to the contract in the base class.

@@ -4,10 +4,12 @@ from .app import App
 from .backends import Backend, MemoryBackend
 from .context import Context
 from .errors import (
+    ChildFailed,
     ConfigError,
     KyuuError,
     NotBoundError,
     Reject,
+    ResultExpired,
     RetryLater,
     SerializationError,
 )
@@ -16,13 +18,16 @@ from .message import Message
 from .middleware import CallNext, Middleware
 from .retry import Retry
 from .routing import Job, Queue, Router, Task
+from .subtasks import Group, Subtask
 
 __all__ = [
     "App",
     "Backend",
     "CallNext",
+    "ChildFailed",
     "ConfigError",
     "Context",
+    "Group",
     "Job",
     "KyuuError",
     "MemoryBackend",
@@ -31,10 +36,12 @@ __all__ = [
     "NotBoundError",
     "Queue",
     "Reject",
+    "ResultExpired",
     "Retry",
     "RetryLater",
     "Router",
     "SerializationError",
+    "Subtask",
     "Task",
     "configure_logging",
 ]

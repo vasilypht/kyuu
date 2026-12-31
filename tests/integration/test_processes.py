@@ -34,6 +34,14 @@ async def job(ctx: Context[None], n: int, seconds: float):
     note(f"start {n} {ctx.attempt} {os.getpid()}")
     await asyncio.sleep(seconds)
     note(f"done {n}")
+
+@app.task
+async def parent(ctx: Context[None]):
+    note(f"parent {ctx.attempt}")
+    async with ctx.group() as group:
+        for n, seconds in ((1, 0), (2, 1.5)):
+            group.spawn(job, n, seconds)
+    note("finished")
 """
 
 
@@ -52,6 +60,7 @@ class Env:
         }
         self.app = App(RedisBackend(url, prefix=self.prefix))
         self.job = self.app.task(name="job")(_job)
+        self.parent = self.app.task(name="parent")(_parent)
         self.processes: list[subprocess.Popen[bytes]] = []
 
     def worker(self, *extra: str) -> subprocess.Popen[bytes]:
@@ -71,6 +80,9 @@ class Env:
 
 
 def _job(n: int, seconds: float) -> None: ...
+
+
+def _parent() -> None: ...
 
 
 @pytest.fixture
@@ -96,6 +108,21 @@ def test_sigkill_in_the_middle_of_a_task(env: Env) -> None:
     env.wait(lambda: len(env.lines("done")) == 5)
     assert sorted(env.lines("done")) == [f"done {n}" for n in range(5)]
     assert {line.split()[2] for line in env.lines("start")[5:]} == {"2"}
+
+
+def test_sigkill_of_a_parent_that_waits(env: Env) -> None:
+    victim = env.worker()
+    _ = env.parent.enqueue_sync()
+    env.wait(lambda: len(env.lines("done 1")) == 1 and len(env.lines("start 2")) == 1)
+    time.sleep(0.2)  # let the result of the first child reach Redis
+    victim.send_signal(signal.SIGKILL)
+    _ = victim.wait()
+
+    _ = env.worker()
+    env.wait(lambda: len(env.lines("finished")) == 1)
+    assert env.lines("parent") == ["parent 1", "parent 2"]
+    assert len(env.lines("start 1")) == 1  # finished before the crash, so not repeated
+    assert [line.split()[2] for line in env.lines("start 2")] == ["1", "2"]
 
 
 def test_sigterm_finishes_running_tasks(env: Env) -> None:

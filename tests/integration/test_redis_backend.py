@@ -4,10 +4,11 @@ from collections.abc import AsyncGenerator
 
 import pytest
 from contracts.backend import Advance, BackendContract
+from contracts.subtasks import SubtasksContract
 from contracts.worker import WorkerContract
 from redis_server import RedisServer
 
-from kyuu import App
+from kyuu import App, Context
 from kyuu.backends.redis import RedisBackend
 
 pytestmark = pytest.mark.integration
@@ -88,3 +89,43 @@ class TestWorkerOnRedis(WorkerContract):
         assert asyncio.get_running_loop().time() - start >= 0.45
         stop.set()
         await worker
+
+
+class TestSubtasksOnRedis(SubtasksContract):
+    async def test_heartbeat_keeps_a_waiting_parent(self, app: App) -> None:
+        attempts: list[int] = []
+
+        @app.task
+        async def child() -> None:
+            await asyncio.sleep(1.5)
+
+        @app.task
+        async def parent(ctx: Context[None]) -> None:
+            attempts.append(ctx.attempt)
+            _ = await (await ctx.spawn(child)).result()
+
+        _ = await parent.enqueue()
+        _ = await asyncio.gather(*(app.run_worker(burst=True, lease=0.6) for _ in range(2)))
+        assert attempts == [1]
+
+    async def test_result_from_another_worker(self, app: App) -> None:
+        other = app.queue("other")
+        results: list[int] = []
+
+        @other.task
+        async def child(n: int) -> int:
+            return n
+
+        @app.task
+        async def parent(ctx: Context[None]) -> None:
+            async with ctx.group() as group:
+                children = [group.spawn(child, n) for n in range(300)]
+            results.append(sum(c.value for c in children))
+
+        _ = await parent.enqueue()
+        stop = asyncio.Event()
+        remote = asyncio.create_task(app.run_worker(["other"], stop=stop))
+        await asyncio.wait_for(app.run_worker(["default"], burst=True), 20)
+        stop.set()
+        await remote
+        assert results == [sum(range(300))]

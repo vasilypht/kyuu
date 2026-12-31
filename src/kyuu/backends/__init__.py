@@ -1,10 +1,10 @@
 """Storages for queues. Modules that need an extra package are imported on demand."""
 
 from ..errors import ConfigError
-from .base import Backend, DeadLetter, Delivery, Stats
+from .base import Backend, DeadLetter, Delivery, Outcome, Record, Stats
 from .memory import MemoryBackend
 
-__all__ = ["Backend", "DeadLetter", "Delivery", "MemoryBackend", "Stats", "from_url"]
+__all__ = ["Backend", "DeadLetter", "Delivery", "MemoryBackend", "Outcome", "Record", "Stats", "from_url"]
 
 
 def from_url(url: str) -> Backend:

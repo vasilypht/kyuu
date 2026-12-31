@@ -1,6 +1,7 @@
 """Queues in Redis Streams.
 
-Every queue has three keys, ``{prefix}:{{queue}}:ready``, ``:delayed`` and ``:dead``. A consumer
+Every queue has the keys ``{prefix}:{{queue}}:ready``, ``:delayed`` and ``:dead``, and a key
+``:record:{id}`` for every spawned payload. A consumer
 group on ``ready`` tracks leases: a pending entry is a running payload, and its idle time is the
 age of the lease. State changes that touch several keys are Lua scripts, so a crash in between
 cannot lose or duplicate a payload.
@@ -8,11 +9,11 @@ cannot lose or duplicate a payload.
 
 import asyncio
 import threading
-from typing import cast, override
+from typing import Literal, cast, override
 from weakref import WeakKeyDictionary
 
 from ..errors import ConfigError
-from .base import Backend, DeadLetter, Delivery, Stats
+from .base import Backend, DeadLetter, Delivery, Outcome, Record, Stats
 
 try:
     import redis
@@ -42,6 +43,22 @@ if tonumber(ARGV[2]) > 0 then
 else
   redis.call('XADD', KEYS[1], '*', 'p', ARGV[1])
 end
+"""
+)
+
+# The first character of a record is its status, so that a script can read it alone.
+_STATUSES: dict[str, Literal["pending", "succeeded", "failed"]] = {"p": "pending", "s": "succeeded", "f": "failed"}
+
+# KEYS: ready, delayed, record. ARGV: payload, delay_ms
+_SPAWN = (
+    """
+local status = redis.call('GETRANGE', KEYS[3], 0, 0)
+if status == 'p' or status == 's' then return 0 end
+redis.call('SET', KEYS[3], 'p')
+"""
+    + _ENQUEUE
+    + """
+return 1
 """
 )
 
@@ -107,7 +124,8 @@ return 1
 """
 )
 
-# KEYS: ready, dead. ARGV: group, consumer, id, payload, error, limit
+# KEYS: ready, dead, and optionally record.
+# ARGV: group, consumer, id, payload, error, limit, and optionally outcome, ttl_ms or 0 for no limit
 _BURY = (
     _OWNED
     + """
@@ -115,13 +133,18 @@ if not owned(ARGV[3]) then return 0 end
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
 redis.call('XDEL', KEYS[1], ARGV[3])
 redis.call('XADD', KEYS[2], 'MAXLEN', '~', ARGV[6], '*', 'p', ARGV[4], 'e', ARGV[5])
+if KEYS[3] then
+  redis.call('SET', KEYS[3], 'f' .. ARGV[7])
+  if tonumber(ARGV[8]) > 0 then redis.call('PEXPIRE', KEYS[3], ARGV[8]) end
+end
 return 1
 """
 )
 
-# KEYS: ready, dead. ARGV: dead_id, payload
+# KEYS: ready, dead, and optionally record. ARGV: dead_id, payload
 _REVIVE = """
 if redis.call('XDEL', KEYS[2], ARGV[1]) == 0 then return 0 end
+if KEYS[3] then redis.call('SET', KEYS[3], 'p') end
 redis.call('XADD', KEYS[1], '*', 'p', ARGV[2])
 return 1
 """
@@ -149,6 +172,22 @@ def _ms(seconds: float) -> int:
         Milliseconds.
     """
     return max(0, round(seconds * 1000))
+
+
+def _ttl_ms(outcome: Outcome) -> int:
+    """Convert the lifetime of a record for Redis.
+
+    Parameters
+    ----------
+    outcome : Outcome
+        What will be written.
+
+    Returns
+    -------
+    int
+        Milliseconds, at least 1, or 0 for no limit.
+    """
+    return 0 if outcome.ttl is None else max(1, _ms(outcome.ttl))
 
 
 class RedisBackend(Backend):
@@ -225,7 +264,7 @@ class RedisBackend(Backend):
             Queue name. The braces keep all keys of a queue in one Redis Cluster slot, which
             scripts require.
         kind : str
-            ``"ready"``, ``"delayed"`` or ``"dead"``.
+            ``"ready"``, ``"delayed"``, ``"dead"`` or ``"record:{id}"``.
 
         Returns
         -------
@@ -322,11 +361,27 @@ class RedisBackend(Backend):
             _ = await self._eval(_EXTEND, [self._key(queue, "ready")], _GROUP, consumer, *ids)
 
     @override
-    async def ack(self, delivery: Delivery) -> None:
+    async def spawn(self, queue: str, payload: str, record_id: str, delay: float = 0) -> bool:
+        keys = [self._key(queue, "ready"), self._key(queue, "delayed"), self._key(queue, f"record:{record_id}")]
+        return bool(await self._eval(_SPAWN, keys, payload, _ms(delay)))
+
+    @override
+    async def records(self, queue: str, ids: list[str]) -> list[Record | None]:
+        if not ids:
+            return []
+        keys = [self._key(queue, f"record:{id_}") for id_ in ids]
+        found = cast("list[str | None]", await self._client.mget(keys))
+        return [Record(_STATUSES[text[0]], text[1:]) if text else None for text in found]
+
+    @override
+    async def ack(self, delivery: Delivery, outcome: Outcome | None = None) -> None:
         ready = self._key(delivery.queue, "ready")
         async with self._client.pipeline(transaction=True) as pipe:
             _ = pipe.xack(ready, _GROUP, delivery.id)
             _ = pipe.xdel(ready, delivery.id)
+            if outcome is not None:
+                record = self._key(delivery.queue, f"record:{outcome.id}")
+                _ = pipe.set(record, "s" + outcome.payload, px=_ttl_ms(outcome) or None)
             _ = await pipe.execute()
 
     @override
@@ -335,9 +390,13 @@ class RedisBackend(Backend):
         return bool(await self._eval(_RETRY, keys, _GROUP, delivery.consumer, delivery.id, payload, _ms(delay)))
 
     @override
-    async def bury(self, delivery: Delivery, payload: str, error: str) -> bool:
+    async def bury(self, delivery: Delivery, payload: str, error: str, outcome: Outcome | None = None) -> bool:
         keys = [self._key(delivery.queue, "ready"), self._key(delivery.queue, "dead")]
-        return bool(await self._eval(_BURY, keys, _GROUP, delivery.consumer, delivery.id, payload, error, _DEAD_LIMIT))
+        args: list[str | int] = [_GROUP, delivery.consumer, delivery.id, payload, error, _DEAD_LIMIT]
+        if outcome is not None:
+            keys.append(self._key(delivery.queue, f"record:{outcome.id}"))
+            args += [outcome.payload, _ttl_ms(outcome)]
+        return bool(await self._eval(_BURY, keys, *args))
 
     @override
     async def stats(self, queue: str) -> Stats:
@@ -368,8 +427,10 @@ class RedisBackend(Backend):
         return [DeadLetter(id_, item["p"], item["e"], int(id_.split("-")[0]) / 1000) for id_, item in entries]
 
     @override
-    async def revive(self, queue: str, dead_id: str, payload: str) -> bool:
+    async def revive(self, queue: str, dead_id: str, payload: str, record_id: str | None = None) -> bool:
         keys = [self._key(queue, "ready"), self._key(queue, "dead")]
+        if record_id is not None:
+            keys.append(self._key(queue, f"record:{record_id}"))
         return bool(await self._eval(_REVIVE, keys, dead_id, payload))
 
     @override

@@ -5,7 +5,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from kyuu import Backend
-from kyuu.backends import Delivery
+from kyuu.backends import Delivery, Outcome, Record
 
 type Advance = Callable[[float], Awaitable[None]]
 
@@ -112,3 +112,31 @@ class BackendContract:
 
         parts = await asyncio.gather(*(drain(f"c{i}") for i in range(5)))
         assert sorted(int(p) for part in parts for p in part) == list(range(200))
+
+    async def test_record_follows_a_spawned_payload(self, backend: Backend, advance: Advance) -> None:
+        assert await backend.records("q", []) == []
+        assert await backend.records("q", ["r"]) == [None]
+        assert await backend.spawn("q", "x", "r")
+        assert not await backend.spawn("q", "x", "r")
+        [d] = await fetch(backend)
+        assert not await backend.spawn("q", "x", "r")
+        assert await backend.bury(d, "x", "boom", Outcome("r", "boom", None))
+        assert await backend.records("q", ["r", "none"]) == [Record("failed", "boom"), None]
+        [letter] = await backend.dead_letters("q")
+        assert await backend.revive("q", letter.id, "x", "r")
+        assert await backend.records("q", ["r"]) == [Record("pending", "")]
+        [d] = await fetch(backend)
+        await backend.ack(d, Outcome("r", "", 0.5))
+        assert await backend.records("q", ["r"]) == [Record("succeeded", "")]
+        assert not await backend.spawn("q", "x", "r")
+        await advance(0.6)
+        assert await backend.records("q", ["r"]) == [None]
+        assert await backend.spawn("q", "x", "r")
+
+    async def test_spawn_after_a_failure_starts_again(self, backend: Backend) -> None:
+        assert await backend.spawn("q", "x", "r")
+        [d] = await fetch(backend)
+        assert await backend.bury(d, "x", "boom", Outcome("r", "boom", 60))
+        assert await backend.spawn("q", "y", "r", delay=60)
+        assert await backend.records("q", ["r"]) == [Record("pending", "")]
+        assert (await backend.stats("q")).delayed == 1

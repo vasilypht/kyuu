@@ -89,6 +89,46 @@ exception: without a `tuple` annotation, a tuple arrives as a list.
 When you change the signature of a task, remember that the old messages are still in the queue.
 A message that does not fit becomes a dead letter right away.
 
+## Subtasks
+
+A task can split its work and wait for the parts:
+
+```python
+@videos.task(result_ttl=3600)  # keep results for an hour instead of a day
+async def convert(url: str, height: int) -> str: ...
+
+
+@videos.task
+async def publish(ctx: Context[State], url: str) -> None:
+    preview = await ctx.spawn(make_preview, url)
+
+    async with ctx.group() as group:  # leaves the block when all of them are done
+        small = group.spawn(convert, url, height=480)
+        large = group.spawn(convert, url, height=1080)
+
+    await ctx.state.site.publish(small.value, large.value, await preview.result())
+```
+
+`value` and `result()` have the return type of the subtask. Waiting is optional.
+
+- **A waiting parent does not block its queue.** It gives its concurrency slot to others, and its
+  `timeout` stands still. It does stay in memory, so thousands of parents waiting at once cost RAM.
+- **Finished work is not repeated.** If the parent runs again, the same calls attach to the subtasks
+  that exist already. A call is recognized by its task and arguments; when the arguments differ
+  between attempts, name it: `ctx.options(key="preview").spawn(...)`.
+- **A failed subtask** raises `ChildFailed` in the parent after its own retries. A group first waits
+  for the others and then raises an `ExceptionGroup`: catch it with `except* ChildFailed`. When the
+  parent is retried, failed subtasks start anew.
+- **`result_ttl`** is the time to keep a result after the subtask finishes, a day by default. Set it
+  on the app, a router, a queue or a task, or for one call with `ctx.options(result_ttl=60)`. `None`
+  keeps results forever. It has to cover the retries of the parent: if a result is gone, waiting
+  raises `ResultExpired`, and a repeated call runs the subtask again.
+- Results are stored in Redis, so return a link to a large file and not the file.
+- A sync task creates subtasks with `ctx.spawn_sync(...)` but cannot wait for them.
+
+An ordinary `enqueue` inside a task stores no result and only remembers the parent: see
+`ctx.parent` and `parent_id` in the logs.
+
 ## Failures
 
 - `Retry(max_attempts=3, delay=1, factor=2, max_delay=300)` can be set on the app, a router, a
@@ -150,7 +190,7 @@ Delivery is **at least once**: a task may run twice, so make tasks idempotent.
 - A sync task cannot be interrupted. After a timeout it is marked as failed, but its thread runs
   to the end.
 - Tasks are as durable as your Redis. Without AOF a Redis crash can lose recent ones.
-- Task results are not stored.
+- Results are stored only for subtasks created with `spawn`.
 
 Requires Python 3.12+ and Redis 6.2+.
 

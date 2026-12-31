@@ -8,9 +8,9 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import override
+from typing import Literal, override
 
-from .base import Backend, DeadLetter, Delivery, Stats
+from .base import Backend, DeadLetter, Delivery, Outcome, Record, Stats
 
 # Seconds between checks in `fetch`. Polling, unlike an event, also notices payloads that other
 # threads enqueue.
@@ -56,12 +56,15 @@ class _Queue:
         Leases by id.
     dead : dict[str, DeadLetter]
         Dead letters by id, oldest first.
+    records : dict[str, tuple[Record, float | None]]
+        Records by id, with the clock time when they expire.
     """
 
     ready: deque[tuple[str, str]] = field(default_factory=deque)
     delayed: list[tuple[float, int, str]] = field(default_factory=list)
     running: dict[str, _Lease] = field(default_factory=dict)
     dead: dict[str, DeadLetter] = field(default_factory=dict)
+    records: dict[str, tuple[Record, float | None]] = field(default_factory=dict)
 
 
 class MemoryBackend(Backend):
@@ -128,6 +131,42 @@ class MemoryBackend(Backend):
         """
         held = self._queue(delivery.queue).running.get(delivery.id)
         return held if held and held.consumer == delivery.consumer else None
+
+    def _record(self, state: _Queue, id_: str) -> Record | None:
+        """Read a record, dropping it if it has expired. The caller holds the lock.
+
+        Parameters
+        ----------
+        state : _Queue
+            Queue of the record.
+        id_ : str
+            Id of the record.
+
+        Returns
+        -------
+        Record | None
+            None if there is none.
+        """
+        record, expires = state.records.get(id_, (None, None))
+        if expires is not None and expires <= self._clock():
+            del state.records[id_]
+            return None
+        return record
+
+    def _finish(self, state: _Queue, status: Literal["succeeded", "failed"], outcome: Outcome) -> None:
+        """Write an outcome. The caller holds the lock.
+
+        Parameters
+        ----------
+        state : _Queue
+            Queue of the record.
+        status : Literal["succeeded", "failed"]
+            New status.
+        outcome : Outcome
+            What to write.
+        """
+        expires = None if outcome.ttl is None else self._clock() + outcome.ttl
+        state.records[outcome.id] = (Record(status, outcome.payload), expires)
 
     def _take(self, name: str, consumer: str, limit: int, lease: float) -> list[Delivery]:
         """Lease whatever is available right now.
@@ -196,9 +235,29 @@ class MemoryBackend(Backend):
                     held.deadline = self._clock() + held.lease
 
     @override
-    async def ack(self, delivery: Delivery) -> None:
+    async def spawn(self, queue: str, payload: str, record_id: str, delay: float = 0) -> bool:
         with self._lock:
-            _ = self._queue(delivery.queue).running.pop(delivery.id, None)
+            state = self._queue(queue)
+            record = self._record(state, record_id)
+            if record is not None and record.status != "failed":
+                return False
+            state.records[record_id] = (Record("pending", ""), None)
+            self._put(state, payload, delay)
+            return True
+
+    @override
+    async def records(self, queue: str, ids: list[str]) -> list[Record | None]:
+        with self._lock:
+            state = self._queue(queue)
+            return [self._record(state, id_) for id_ in ids]
+
+    @override
+    async def ack(self, delivery: Delivery, outcome: Outcome | None = None) -> None:
+        with self._lock:
+            state = self._queue(delivery.queue)
+            _ = state.running.pop(delivery.id, None)
+            if outcome is not None:
+                self._finish(state, "succeeded", outcome)
 
     @override
     async def retry(self, delivery: Delivery, payload: str, delay: float) -> bool:
@@ -211,13 +270,15 @@ class MemoryBackend(Backend):
             return True
 
     @override
-    async def bury(self, delivery: Delivery, payload: str, error: str) -> bool:
+    async def bury(self, delivery: Delivery, payload: str, error: str, outcome: Outcome | None = None) -> bool:
         with self._lock:
             if not self._owned(delivery):
                 return False
             state = self._queue(delivery.queue)
             del state.running[delivery.id]
             state.dead[delivery.id] = DeadLetter(delivery.id, payload, error, time.time())
+            if outcome is not None:
+                self._finish(state, "failed", outcome)
             return True
 
     @override
@@ -232,10 +293,12 @@ class MemoryBackend(Backend):
             return list(itertools.islice(self._queue(queue).dead.values(), limit))
 
     @override
-    async def revive(self, queue: str, dead_id: str, payload: str) -> bool:
+    async def revive(self, queue: str, dead_id: str, payload: str, record_id: str | None = None) -> bool:
         with self._lock:
             state = self._queue(queue)
             if state.dead.pop(dead_id, None) is None:
                 return False
+            if record_id is not None:
+                state.records[record_id] = (Record("pending", ""), None)
             self._put(state, payload, 0)
             return True
