@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kyuu"
+version = "0.1.0.dev0"
+description = "Typed task queues for Python: many queues in one app, async and sync"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+redis = ["redis>=5.0.8"]
+
+[project.scripts]
+kyuu = "kyuu.cli:main"
+
+[dependency-groups]
+dev = ["kyuu[redis]", "mypy>=1.13", "pyright>=1.1.390", "pytest>=8", "pytest-asyncio>=0.24", "pytest-xdist>=3.6", "ruff>=0.8"]
+
+[tool.uv.sources]
+kyuu = { workspace = true }
+
+[tool.uv.workspace]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests/typing_cases.py"]
+
+[tool.pyright]
+include = ["src", "tests/typing_cases.py"]
