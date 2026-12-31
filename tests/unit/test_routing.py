@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import pytest
 
 import kyuu
@@ -34,7 +32,7 @@ def test_context_detection() -> None:
     async def a(ctx: Context[int], x: int) -> None: ...
 
     @app.task
-    async def b(ctx: kyuu.Context[NotImported], x: int) -> None: ...  # type: ignore  # noqa: F821
+    async def b(ctx: "kyuu.Context[NotImported]", x: int) -> None: ...  # type: ignore  # noqa: F821
 
     @app.task
     async def c(ctx: int) -> None: ...
@@ -49,7 +47,7 @@ def test_unbound_router() -> None:
     def f() -> None: ...
 
     with pytest.raises(NotBoundError, match="billing"):
-        f.enqueue_sync()
+        _ = f.enqueue_sync()
 
 
 def test_arguments_are_checked_before_sending() -> None:
@@ -61,16 +59,16 @@ def test_arguments_are_checked_before_sending() -> None:
     with pytest.raises(TypeError, match="missing a required argument"):
         f.enqueue_sync()  # type: ignore[call-arg]
     with pytest.raises(SerializationError, match="f: argument 'x': object is not"):
-        f.enqueue_sync(object())
+        _ = f.enqueue_sync(object())
 
 
 def test_wiring_errors() -> None:
     app = App("memory://")
-    app.queue("q")
+    _ = app.queue("q")
     with pytest.raises(ConfigError, match="already defined"):
-        app.queue("q")
+        _ = app.queue("q")
     with pytest.raises(ConfigError, match="invalid"):
-        app.queue("a b")
+        _ = app.queue("a b")
     router = Router("r")
     app.include_router(router)
     with pytest.raises(ConfigError, match="already included"):
@@ -78,14 +76,14 @@ def test_wiring_errors() -> None:
     with pytest.raises(ConfigError, match="App cannot"):
         app.include_router(App("memory://"))
     with pytest.raises(ConfigError, match="scheme"):
-        App("kafka://x")
+        _ = App("kafka://x")
 
     def same() -> None: ...
 
-    app.task(same)
-    app.task(same)
+    _ = app.task(same)
+    _ = app.task(same)
     with pytest.raises(ConfigError, match="two tasks"):
-        app.all_tasks()
+        _ = app.all_tasks()
 
 
 def test_settings_are_inherited() -> None:
@@ -114,7 +112,7 @@ async def test_test_mode() -> None:
 
     with app.test_mode() as memory:
         assert isinstance(memory, MemoryBackend)
-        await f.enqueue(1)
+        _ = await f.enqueue(1)
         await app.run_worker(burst=True)
     assert seen == [1]
     assert app.backend is not memory

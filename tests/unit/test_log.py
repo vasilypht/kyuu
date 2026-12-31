@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import io
 import json
@@ -35,7 +33,7 @@ async def test_json() -> None:
     @app.task
     async def one(ctx: Context[None]) -> None:
         ctx.log.info("привет %s", "мир", name="n", level="mine", amount=5)
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)  # let other tasks run in between
         logging.getLogger("lib").warning("from %s", "library", extra={"size": 3})
 
     @app.task

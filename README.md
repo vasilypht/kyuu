@@ -66,6 +66,7 @@ await charge.enqueue(1)  # queue "billing.invoices", task "billing.charge"
 ```
 
 The context is optional: annotate the first parameter with `Context[...]` to receive it.
+Give other first parameters a real type: mypy and pyright take `Any` and `object` for a context.
 `ctx.state` comes from the nearest router with a lifespan, `ctx.app_state` from the app.
 
 In a web app, call `await app.close()` on shutdown to close the connections that `enqueue` opened.
@@ -128,7 +129,7 @@ including records of other libraries, carries `task_id`, `task`, `queue` and `at
 If you run the worker from your own code, kyuu writes to the standard `logging` module and changes
 no settings. Call `kyuu.configure_logging("json")` to get the same output as from the CLI.
 
-## Tests
+## Testing your tasks
 
 ```python
 with app.test_mode():  # an empty in-memory backend
@@ -151,11 +152,12 @@ Delivery is **at least once**: a task may run twice, so make tasks idempotent.
 - Tasks are as durable as your Redis. Without AOF a Redis crash can lose recent ones.
 - Task results are not stored.
 
-Requires Python 3.11+ and Redis 6.2+.
+Requires Python 3.12+ and Redis 6.2+.
 
 ## Development
 
 ```bash
 uv sync
-uv run pytest -n auto   # needs redis-server in PATH
+uv run pytest                      # unit tests
+uv run pytest -m integration -n 4  # needs redis-server in PATH
 ```

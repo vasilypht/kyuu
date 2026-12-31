@@ -32,13 +32,13 @@ def sync_ctx(ctx: Context[State], user_id: int) -> str:
 
 
 async def check(ctx: Context[State]) -> None:
-    assert_type(await plain.enqueue("x", times=2), Job)
-    assert_type(await plain("x"), int)
-    assert_type(await with_ctx(ctx, 1), str)
-    assert_type(sync_ctx(ctx, 1), str)
-    await with_ctx.enqueue(1)
-    await with_ctx.options(delay=5).enqueue(user_id=1)
-    sync_ctx.enqueue_sync(1)
+    _ = assert_type(await plain.enqueue("x", times=2), Job)
+    _ = assert_type(await plain("x"), int)
+    _ = assert_type(await with_ctx(ctx, 1), str)
+    _ = assert_type(sync_ctx(ctx, 1), str)
+    _ = await with_ctx.enqueue(1)
+    _ = await with_ctx.options(delay=5).enqueue(user_id=1)
+    _ = sync_ctx.enqueue_sync(1)
 
     await plain.enqueue(1)  # type: ignore[arg-type]
     await with_ctx.enqueue("1")  # type: ignore[arg-type]

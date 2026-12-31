@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import datetime as dt
 import enum
 import inspect
@@ -44,7 +42,7 @@ class Options(TypedDict, total=False):
 @dataclass
 class Node:
     day: dt.date
-    children: list[Node] = field(default_factory=list)
+    children: list["Node"] = field(default_factory=list)
     total: int = field(init=False, default=0)
 
 
@@ -129,27 +127,30 @@ def test_tuple_without_annotation_becomes_a_list() -> None:
 def test_values_that_would_change_are_refused(hint: Any, value: Any) -> None:
     app = App("memory://")
 
-    def f(x: Any) -> None: ...
+    def f(x: int) -> None: ...  # replaced below
 
     f.__annotations__["x"] = hint
     with pytest.raises(SerializationError):
-        app.task(f).enqueue_sync(value)
+        _ = app.task(f).enqueue_sync(value)
 
 
-async def test_through_a_worker(app: App) -> None:
+async def test_through_a_worker() -> None:
+    app = App("memory://")
     seen: list[Any] = []
 
     @app.task
-    async def f(a: dt.date, missing: Missing, *rest: uuid.UUID, k: Decimal, **extra: Color) -> None:
+    async def f(a: dt.date, missing: "Missing", *rest: uuid.UUID, k: Decimal, **extra: Color) -> None:
         seen.append((a, missing, rest, k, extra))
 
-    await f.enqueue(DAY, 1, ID, ID, k=Decimal("1.0"), z=Color.RED)
+    _ = await f.enqueue(DAY, 1, ID, ID, k=Decimal("1.0"), z=Color.RED)
     await app.run_worker(burst=True)
     assert seen == [(DAY, 1, (ID, ID), Decimal("1.0"), {"z": Color.RED})]
     assert isinstance(seen[0][4]["z"], Color)
 
 
-async def test_old_message_that_no_longer_fits_is_buried_at_once(app: App) -> None:
+async def test_old_message_that_no_longer_fits_is_buried_at_once() -> None:
+    app = App("memory://")
+
     @app.task
     async def f(day: dt.date) -> None: ...
 
